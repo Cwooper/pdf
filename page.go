@@ -17,6 +17,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // The structures a PDF uses to describe pages and outlines are graphs of
@@ -633,6 +635,8 @@ func (f Font) type0Encoding() TextEncoding {
 	switch {
 	case enc.Kind() == Name && enc.Name() == "UniGB-UCS2-H":
 		return &ucs2Encoder{}
+	case enc.Kind() == Name && (enc.Name() == "GBK-EUC-H" || enc.Name() == "GBK-EUC-V"):
+		return newGBKEncoder()
 	case toUnicode.Kind() != Stream && (enc.Kind() == Null || enc.Kind() == Name && enc.Name() == "Identity-H"):
 		return &byteEncoder{&pdfDocEncoding}
 	}
@@ -804,6 +808,19 @@ func (e *ucs2Encoder) appendRunes(r []rune, raw string, limit int) []rune {
 		r = append(r, u)
 	}
 	return r
+}
+
+func newGBKEncoder() TextEncoding { return gbkEncoder{} }
+
+// A gbkEncoder decodes the GBK codes of the GBK-EUC-H and GBK-EUC-V CMaps.
+// It makes a Decoder per call, since one keeps state and an encoder is shared
+// by every goroutine reading the font.
+type gbkEncoder struct{}
+
+func (gbkEncoder) Decode(raw string) string {
+	// GBK decodes a bad byte as U+FFFD and never fails.
+	text, _ := simplifiedchinese.GBK.NewDecoder().String(raw)
+	return text
 }
 
 type byteEncoder struct {

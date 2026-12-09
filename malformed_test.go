@@ -186,6 +186,7 @@ func TestMalformedFileStructure(t *testing.T) {
 		{"empty", nil},
 		{"header only", []byte("%PDF-1.5\n")},
 		{"truncated", []byte("%PDF-1.5\n" + pad() + "startxref\n9\n%%EOF\n")},
+		{"startxref huge", []byte("%PDF-1.5\n" + pad() + "startxref\n999999999999\n%%EOF\n")},
 		{"startxref not a number", []byte("%PDF-1.5\n" + pad() + "startxref\nxyz\n%%EOF\n")},
 		{"no eof marker", []byte("%PDF-1.5\n" + pad() + "startxref\n9\n")},
 		{"bad version", []byte("%PDF-9.9\n" + pad() + "startxref\n9\n%%EOF\n")},
@@ -286,6 +287,23 @@ func TestMalformedContentStream(t *testing.T) {
 	for _, content := range []string{"Q", "q Q Q", "Q Q Q", "q q Q Q Q"} {
 		t.Run("unbalanced "+content, func(t *testing.T) {
 			mustNotCrash(t, func() { pageWithContent(content).Content() })
+		})
+	}
+
+	// An operator short of operands is malformed input, never a runtime
+	// error.
+	for _, content := range []string{"1 2 Tm", "Tm", "1 2 3 cm", "re", "1 Tj", "TJ"} {
+		t.Run("bad operands "+content, func(t *testing.T) {
+			p := pageWithContent(content)
+			var errs [3]error
+			mustNotCrash(t, func() { _, errs[0] = p.GetPlainText(nil) })
+			mustNotCrash(t, func() { _, errs[1] = p.GetTextByRow() })
+			mustNotCrash(t, func() { _, errs[2] = p.GetTextByColumn() })
+			for _, err := range errs {
+				if err != nil && strings.Contains(err.Error(), "runtime error") {
+					t.Error(err)
+				}
+			}
 		})
 	}
 }
@@ -625,6 +643,7 @@ func TestMalformedObjectStream(t *testing.T) {
 		{"n negative", "/N -1 /First 14"},
 		{"n zero", "/N 0 /First 14"},
 		{"first zero", "/N 3 /First 0"},
+		{"first negative", "/N 3 /First -1"},
 		{"first huge", "/N 3 /First 9223372036854775807"},
 		{"first missing", "/N 3"},
 		{"n missing", "/First 14"},

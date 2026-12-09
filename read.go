@@ -155,7 +155,8 @@ const (
 	// maxXrefEntries bounds the entries a cross-reference table may store.
 	// Object streams are compressed, so the file length is not a usable bound
 	// here: a few kilobytes of xref stream can describe millions of entries.
-	// Real files hold at most a few hundred thousand objects.
+	// Kept below upstream's 1<<23, which lets a 16 KB file grow a 450 MB
+	// table.
 	maxXrefEntries = 1 << 20
 
 	// maxXrefRows bounds the rows read across a whole /Prev chain, stored or

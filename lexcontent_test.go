@@ -461,7 +461,7 @@ func TestQuoteOperator(t *testing.T) {
 // TestMissingOperands verifies that TJ and Tm with too few operands are
 // reported as malformed content rather than indexing past their operands.
 func TestMissingOperands(t *testing.T) {
-	for _, content := range []string{"BT TJ ET", "BT 1 Tm (a) Tj ET"} {
+	for _, content := range []string{"BT TJ ET", "BT 1 Tm (a) Tj ET", "Tm"} {
 		t.Run(content, func(t *testing.T) {
 			p := pageWithContent(content)
 			noRuntimePanic(t, func() { p.Content() })
@@ -471,6 +471,9 @@ func TestMissingOperands(t *testing.T) {
 			}
 			if _, err := p.GetTextByRow(); err == nil || strings.Contains(err.Error(), "runtime error") {
 				t.Errorf("GetTextByRow: got %v, want a malformed content error", err)
+			}
+			if _, err := p.GetTextByColumn(); err == nil || strings.Contains(err.Error(), "runtime error") {
+				t.Errorf("GetTextByColumn: got %v, want a malformed content error", err)
 			}
 		})
 	}

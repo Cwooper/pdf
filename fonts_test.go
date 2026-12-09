@@ -401,12 +401,26 @@ func TestSimpleFontEncodingOrder(t *testing.T) {
 // cmap decodes through it whatever its /Encoding names.
 func TestType0ToUnicodeAnyEncoding(t *testing.T) {
 	cm := streamObj("1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfchar <0001> <0041> endbfchar")
-	for _, enc := range []string{"/Identity-H", "/Identity-V", "/UniJIS-UCS2-H", "7 0 R"} {
+	for _, enc := range []string{"/Identity-H", "/Identity-V", "/UniJIS-UCS2-H", "/GBK-EUC-H", "7 0 R"} {
 		t.Run(enc, func(t *testing.T) {
 			r := fontPage(t, "BT /F1 12 Tf <00010001> Tj ET",
 				"<< /Subtype /Type0 /Encoding "+enc+" /ToUnicode 6 0 R /DescendantFonts [<< /DW 500 >>] >>", cm, streamObj("embedded cmap"))
 			if got, err := r.Page(1).GetPlainText(nil); err != nil || got != "\nAA" {
 				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\nAA")
+			}
+		})
+	}
+}
+
+// TestType0GBK verifies that a Type0 font with no ToUnicode cmap decodes
+// codes in the GBK CMaps as GBK.
+func TestType0GBK(t *testing.T) {
+	for _, enc := range []string{"/GBK-EUC-H", "/GBK-EUC-V"} {
+		t.Run(enc, func(t *testing.T) {
+			r := fontPage(t, "BT /F1 12 Tf <cda8d3c3> Tj ET",
+				"<< /Subtype /Type0 /Encoding "+enc+" /DescendantFonts [<< /DW 500 >>] >>")
+			if got, err := r.Page(1).GetPlainText(nil); err != nil || got != "\n通用" {
+				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\n通用")
 			}
 		})
 	}
