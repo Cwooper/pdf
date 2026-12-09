@@ -142,8 +142,27 @@ func TestCyclicOutlineByReference(t *testing.T) {
 	b.WriteString("trailer\n<< /Size 2 /Root << /Outlines << /First 1 0 R >> >> >>\n")
 	fmt.Fprintf(&b, "startxref\n%d\n%%%%EOF\n", xrefOff)
 	r := openPDF(t, []byte(b.String()))
-	if n := countOutline(r.Outline()); n > 3 {
-		t.Errorf("outline has %d nodes, want the single entry visited once", n)
+	o := r.Outline()
+	if n := countOutline(o); n != 2 || o.Child[0].Title != "loop" {
+		t.Errorf("outline = %+v, want the single entry visited once", o)
+	}
+}
+
+// TestOutlineAtNodeCap verifies that an outline of exactly maxOutlineNodes
+// items keeps every one.
+func TestOutlineAtNodeCap(t *testing.T) {
+	var next object
+	for range maxOutlineNodes {
+		item := dict{name("Title"): "t"}
+		if next != nil {
+			item[name("Next")] = next
+		}
+		next = item
+	}
+	r := &Reader{}
+	r.trailer = dict{name("Root"): dict{name("Outlines"): dict{name("First"): next}}}
+	if got := len(r.Outline().Child); got != maxOutlineNodes {
+		t.Errorf("outline has %d items, want %d", got, maxOutlineNodes)
 	}
 }
 

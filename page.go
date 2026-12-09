@@ -1879,7 +1879,8 @@ type Outline struct {
 func (r *Reader) Outline() (x Outline) {
 	var err error
 	defer recoverTo(&err, func() { x = Outline{} })
-	w := outlineWalk{budget: maxOutlineNodes, seen: make(map[objptr]bool)}
+	// The root is not an item, so it takes no part of maxOutlineNodes.
+	w := outlineWalk{budget: maxOutlineNodes + 1, seen: make(map[objptr]bool)}
 	return w.build(r.Trailer().Key("Root").Key("Outlines"), 0)
 }
 
