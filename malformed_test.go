@@ -290,11 +290,12 @@ func TestMalformedContentStream(t *testing.T) {
 		})
 	}
 
-	// An operator short of operands is malformed input, never a runtime
-	// error.
+	// An operator with too few or wrong-type operands is malformed input,
+	// never a runtime error.
 	for _, content := range []string{"1 2 Tm", "Tm", "1 2 3 cm", "re", "1 Tj", "TJ"} {
 		t.Run("bad operands "+content, func(t *testing.T) {
 			p := pageWithContent(content)
+			noRuntimePanic(t, func() { p.Content() })
 			var errs [3]error
 			mustNotCrash(t, func() { _, errs[0] = p.GetPlainText(nil) })
 			mustNotCrash(t, func() { _, errs[1] = p.GetTextByRow() })
@@ -662,12 +663,11 @@ func TestMalformedObjectStream(t *testing.T) {
 			// hang, and any failure has to arrive as an error.
 			mustNotCrash(t, func() {
 				r, err := NewReader(bytes.NewReader(data), int64(len(data)))
-				if err != nil {
-					t.Logf("NewReader reported: %v", err)
-					return
+				if err == nil {
+					_, err = r.GetPlainText()
 				}
-				if _, err := r.GetPlainText(); err != nil {
-					t.Logf("GetPlainText reported: %v", err)
+				if err != nil && strings.Contains(err.Error(), "runtime error") {
+					t.Error(err)
 				}
 			})
 		})

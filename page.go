@@ -636,7 +636,7 @@ func (f Font) type0Encoding() TextEncoding {
 	case enc.Kind() == Name && enc.Name() == "UniGB-UCS2-H":
 		return &ucs2Encoder{}
 	case enc.Kind() == Name && (enc.Name() == "GBK-EUC-H" || enc.Name() == "GBK-EUC-V"):
-		return newGBKEncoder()
+		return gbkEncoder{}
 	case toUnicode.Kind() != Stream && (enc.Kind() == Null || enc.Kind() == Name && enc.Name() == "Identity-H"):
 		return &byteEncoder{&pdfDocEncoding}
 	}
@@ -810,17 +810,34 @@ func (e *ucs2Encoder) appendRunes(r []rune, raw string, limit int) []rune {
 	return r
 }
 
-func newGBKEncoder() TextEncoding { return gbkEncoder{} }
-
 // A gbkEncoder decodes the GBK codes of the GBK-EUC-H and GBK-EUC-V CMaps.
-// It makes a Decoder per call, since one keeps state and an encoder is shared
-// by every goroutine reading the font.
+// It makes a Decoder per call, since x/text promises no concurrency safety
+// for one and an encoder is shared by every goroutine reading the font.
 type gbkEncoder struct{}
 
 func (gbkEncoder) Decode(raw string) string {
 	// GBK decodes a bad byte as U+FFFD and never fails.
 	text, _ := simplifiedchinese.GBK.NewDecoder().String(raw)
 	return text
+}
+
+func (e gbkEncoder) appendRunes(r []rune, raw string, limit int) []rune {
+	// A code is at most two bytes, so the first n codes lie within 2n bytes.
+	n := max(0, limit-len(r))
+	if n <= len(raw)/2 {
+		raw = raw[:2*n]
+	}
+	text := []rune(e.Decode(raw))
+	return append(r, text[:min(len(text), n)]...)
+}
+
+// gbkCodeLen returns the length of the GBK code raw starts with: two bytes
+// after a lead byte, else one.
+func gbkCodeLen(raw string) int {
+	if c := raw[0]; c >= 0x81 && c <= 0xfe {
+		return min(2, len(raw))
+	}
+	return 1
 }
 
 type byteEncoder struct {
@@ -1175,10 +1192,13 @@ func codeFits(code string) bool {
 }
 
 // cidCodeLen returns the length of the Type0 font code raw starts with:
-// as the font's cmap reads it, or else the two bytes of Identity-H.
+// as the font's cmap or GBK reads it, or else the two bytes of Identity-H.
 func cidCodeLen(enc TextEncoding, raw string) int {
-	if m, ok := enc.(*cmap); ok {
-		return max(1, m.codeLen(raw))
+	switch e := enc.(type) {
+	case *cmap:
+		return max(1, e.codeLen(raw))
+	case gbkEncoder:
+		return gbkCodeLen(raw)
 	}
 	return min(2, len(raw))
 }

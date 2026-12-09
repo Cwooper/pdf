@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -413,16 +414,37 @@ func TestType0ToUnicodeAnyEncoding(t *testing.T) {
 }
 
 // TestType0GBK verifies that a Type0 font with no ToUnicode cmap decodes
-// codes in the GBK CMaps as GBK.
+// codes in the GBK CMaps as GBK, one byte below a lead byte and two after,
+// in each text path.
 func TestType0GBK(t *testing.T) {
 	for _, enc := range []string{"/GBK-EUC-H", "/GBK-EUC-V"} {
 		t.Run(enc, func(t *testing.T) {
-			r := fontPage(t, "BT /F1 12 Tf <cda8d3c3> Tj ET",
+			r := fontPage(t, "BT /F1 12 Tf <61cda8d3c3> Tj ET",
 				"<< /Subtype /Type0 /Encoding "+enc+" /DescendantFonts [<< /DW 500 >>] >>")
-			if got, err := r.Page(1).GetPlainText(nil); err != nil || got != "\n通用" {
-				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\n通用")
+			if got, err := r.Page(1).GetPlainText(nil); err != nil || got != "\na通用" {
+				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\na通用")
+			}
+			var got []string
+			for _, tx := range r.Page(1).Content().Text {
+				got = append(got, tx.S)
+			}
+			if want := []string{"a", "通", "用"}; !slices.Equal(got, want) {
+				t.Errorf("Content = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// TestGBKGlyphLimit verifies that a GBK string is cut at the glyph limit by
+// characters, not bytes.
+func TestGBKGlyphLimit(t *testing.T) {
+	raw := strings.Repeat("\xcd\xa8", 10)
+	got := string(gbkEncoder{}.appendRunes(nil, raw, 7))
+	if want := strings.Repeat("通", 7); got != want {
+		t.Errorf("appendRunes = %q, want %q", got, want)
+	}
+	if got := string(gbkEncoder{}.appendRunes(nil, "a\xcd", 5)); got != "a\ufffd" {
+		t.Errorf("appendRunes on a cut code = %q, want %q", got, "a\ufffd")
 	}
 }
 
