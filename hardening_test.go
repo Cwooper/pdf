@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -406,15 +407,94 @@ func TestNegativeOffsets(t *testing.T) {
 // range.
 func TestNegativeXrefValues(t *testing.T) {
 	for name, data := range map[string][]byte{
-		"startxref":   []byte("%PDF-1.4\n" + pad() + "startxref\n-1\n%%EOF\n"),
-		"table Prev":  xrefTablePDF("0 1\n0000000000 65535 f \n", "<< /Size 1 /Prev -1 >>"),
-		"stream Prev": xrefStreamPDF("/Size 1 /W [1 1 1] /Prev -1", "\x00\x00\x00"),
-		"table Size":  xrefTablePDF("0 1\n0000000000 65535 f \n", "<< /Size -1 >>"),
+		"startxref":        []byte("%PDF-1.4\n" + pad() + "startxref\n-1\n%%EOF\n"),
+		"table Prev":       xrefTablePDF("0 1\n0000000000 65535 f \n", "<< /Size 1 /Prev -1 >>"),
+		"stream Prev":      xrefStreamPDF("/Size 1 /W [1 1 1] /Prev -1", "\x00\x00\x00"),
+		"table Size":       xrefTablePDF("0 1\n0000000000 65535 f \n", "<< /Size -1 >>"),
+		"table count":      xrefTablePDF("0 1\n0000000000 65535 f \n1 -1\n", "<< /Size 2 >>"),
+		"stream count":     xrefStreamPDF("/Size 4 /W [1 1 1] /Index [1 -1 2 1]", "\x01\x09\x00"),
+		"prev stream Size": prevXrefStreamPDF("/Size -1 /Index [0 1]"),
 	} {
 		if err := openBytes(data); err == nil || strings.Contains(err.Error(), "runtime error") {
 			t.Errorf("%s: got %v, want it reported as malformed", name, err)
 		}
 	}
+}
+
+// prevXrefStreamPDF builds a PDF whose xref stream's /Prev is a second
+// xref stream carrying hdr, each holding one free row.
+func prevXrefStreamPDF(hdr string) []byte {
+	section := func(num int, hdr string) string {
+		return fmt.Sprintf("%d 0 obj\n<< /Type /XRef /W [1 1 1] /Length 3 %s >>\nstream\n\x00\x00\x00\nendstream\nendobj\n", num, hdr)
+	}
+	var b strings.Builder
+	b.WriteString("%PDF-1.5\n")
+	b.WriteString(pad())
+	prev := b.Len()
+	b.WriteString(section(1, hdr))
+	start := b.Len()
+	b.WriteString(section(2, fmt.Sprintf("/Size 1 /Prev %d", prev)))
+	fmt.Fprintf(&b, "startxref\n%d\n%%%%EOF\n", start)
+	return []byte(b.String())
+}
+
+// TestReadsStopAtDeclaredEnd verifies that no offset or /Length reaches past
+// the size given to NewReader into the rest of its ReaderAt.
+func TestReadsStopAtDeclaredEnd(t *testing.T) {
+	const beyond = "SECRET"
+	// open reads data, declared as its own length, followed by tail.
+	open := func(data []byte, tail string) (*Reader, error) {
+		all := append(slices.Clip(data), tail...)
+		return NewReader(bytes.NewReader(all), int64(len(data)))
+	}
+	// pastEnd is an offset into the tail of a file data long.
+	pastEnd := func(data []byte) int { return len(data) + 10 }
+	xrefAt := "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Root << /" + beyond + " true >> >>\n"
+
+	t.Run("startxref", func(t *testing.T) {
+		data := []byte("%PDF-1.4\n" + pad() + "startxref\n0000000000\n%%EOF\n")
+		data = bytes.Replace(data, []byte("0000000000"), fmt.Appendf(nil, "%010d", pastEnd(data)), 1)
+		if _, err := open(data, strings.Repeat(" ", 10)+xrefAt); err == nil || !strings.Contains(err.Error(), "outside") {
+			t.Errorf("got %v, want startxref reported outside the file", err)
+		}
+	})
+
+	t.Run("Prev", func(t *testing.T) {
+		data := xrefTablePDF("0 1\n0000000000 65535 f \n", "<< /Size 1 /Prev 0000000000 >>")
+		data = bytes.Replace(data, []byte("/Prev 0000000000"), fmt.Appendf(nil, "/Prev %010d", pastEnd(data)), 1)
+		if _, err := open(data, strings.Repeat(" ", 10)+xrefAt); err == nil || !strings.Contains(err.Error(), "outside") {
+			t.Errorf("got %v, want /Prev reported outside the file", err)
+		}
+	})
+
+	t.Run("object offset", func(t *testing.T) {
+		data := xrefTablePDF("0 2\n0000000000 65535 f \n0000000000 00000 n \n", "<< /Size 2 /Root 1 0 R >>")
+		data = bytes.Replace(data, []byte("0000000000 00000 n"), fmt.Appendf(nil, "%010d 00000 n", pastEnd(data)), 1)
+		r, err := open(data, strings.Repeat(" ", 10)+"1 0 obj\n<< /"+beyond+" true >>\nendobj\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var root Value
+		mustNotCrash(t, func() {
+			defer func() { recover() }()
+			root = r.Trailer().Key("Root")
+		})
+		if root.Key(beyond).Bool() {
+			t.Errorf("resolved object 1 from past the declared end")
+		}
+	})
+
+	t.Run("stream Length", func(t *testing.T) {
+		data := pagePDF("", "<< /Length 100000 >>\nstream\nBT (in) Tj ET\nendstream")
+		r, err := open(data, beyond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(r.Page(1).V.Key("Contents").Reader())
+		if !bytes.Contains(got, []byte("(in)")) || bytes.Contains(got, []byte(beyond)) {
+			t.Errorf("stream read %q, want it cut at the declared end", got)
+		}
+	})
 }
 
 // buildPDF returns a file holding objs as objects 1, 2, ..., with object 1

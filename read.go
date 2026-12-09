@@ -262,6 +262,13 @@ func (t *xrefTable) truncate(size int64) {
 
 // checkObjectNumber reports whether x may be used as a cross-reference table
 // index.
+// section reads up to n bytes of the file from off, never past the size
+// the caller declared: the ReaderAt may hold more, and io.NewSectionReader
+// takes a negative length as unbounded.
+func (r *Reader) section(off, n int64) *io.SectionReader {
+	return io.NewSectionReader(r.f, off, max(0, min(n, r.end-off)))
+}
+
 func checkObjectNumber(x int64) error {
 	if x < 0 || x > maxObjectNumber {
 		return fmt.Errorf("object number %d out of range [0, %d]", x, maxObjectNumber)
@@ -477,10 +484,10 @@ func openAt(f io.ReaderAt, size int64, o Options) (r *Reader, err error) {
 	if !ok {
 		return nil, fmt.Errorf("malformed PDF file: startxref not followed by integer")
 	}
-	if startxref < 0 {
-		return nil, fmt.Errorf("malformed PDF file: negative startxref %d", startxref)
+	if startxref < 0 || startxref >= r.end {
+		return nil, fmt.Errorf("malformed PDF file: startxref %d outside the file", startxref)
 	}
-	b = newBuffer(io.NewSectionReader(r.f, startxref, r.end-startxref), startxref)
+	b = newBuffer(r.section(startxref, r.end), startxref)
 	xref, trailerptr, trailer, err := readXref(r, b)
 	if err != nil {
 		return nil, err
@@ -544,14 +551,14 @@ func readPrevXrefs(r *Reader, first object, parse func(b *buffer) (object, error
 		if !ok {
 			return fmt.Errorf("malformed PDF: xref Prev is not integer: %v", prev)
 		}
-		if off < 0 {
-			return fmt.Errorf("malformed PDF: negative xref Prev %d", off)
+		if off < 0 || off >= r.end {
+			return fmt.Errorf("malformed PDF: xref Prev %d outside the file", off)
 		}
 		if seen[off] {
 			return nil
 		}
 		seen[off] = true
-		b := newBuffer(io.NewSectionReader(r.f, off, r.end-off), off)
+		b := newBuffer(r.section(off, r.end), off)
 		next, err := parse(b)
 		if err != nil {
 			return err
@@ -608,6 +615,9 @@ func readXrefStream(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 			return nil, fmt.Errorf("malformed PDF: xref prev stream does not have type XRef")
 		}
 		psize := prev.Key("Size").Int64()
+		if psize < 0 {
+			return nil, fmt.Errorf("malformed PDF: xref prev stream has negative Size %d", psize)
+		}
 		if psize > size {
 			return nil, fmt.Errorf("malformed PDF: xref prev stream larger than last stream")
 		}
@@ -669,7 +679,7 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*
 	for len(index) > 0 {
 		start, ok1 := index[0].(int64)
 		n, ok2 := index[1].(int64)
-		if !ok1 || !ok2 {
+		if !ok1 || !ok2 || n < 0 {
 			return nil, fmt.Errorf("malformed Index pair %v %v %T %T", objfmt(index[0]), objfmt(index[1]), index[0], index[1])
 		}
 		index = index[2:]
@@ -795,7 +805,7 @@ func readXrefTableData(b *buffer, table *xrefTable) (*xrefTable, error) {
 		}
 		start, ok1 := tok.(int64)
 		n, ok2 := b.readToken().(int64)
-		if !ok1 || !ok2 {
+		if !ok1 || !ok2 || n < 0 {
 			return nil, fmt.Errorf("malformed xref table")
 		}
 		// Object numbers must fit an objptr's uint32.
@@ -1153,7 +1163,7 @@ func (r *Reader) resolve(parent objptr, x interface{}) Value {
 			}
 			x = r.objectInStream(ptr, xref.stream)
 		} else {
-			b := newBuffer(io.NewSectionReader(r.f, xref.offset, r.end-xref.offset), xref.offset)
+			b := newBuffer(r.section(xref.offset, r.end), xref.offset)
 			b.key = r.key
 			b.crypt = r.strCrypt
 			obj = b.readObject()
@@ -1498,7 +1508,7 @@ func (v Value) Reader() io.ReadCloser {
 		filters, params = filters[1:], params[1:]
 	}
 	var rd io.Reader
-	rd = io.NewSectionReader(v.r.f, x.offset, streamLen)
+	rd = v.r.section(x.offset, streamLen)
 	if m != cryptNone {
 		if v.r.key == nil {
 			return &errorReadCloser{v.r.keyErr}
