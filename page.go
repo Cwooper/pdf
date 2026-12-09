@@ -232,7 +232,7 @@ func (r *Reader) GetPlainText() (reader io.Reader, err error) {
 	// its own.
 	defer func() {
 		if e := recover(); e != nil {
-			reader, err = &bytes.Buffer{}, recoveredError(e)
+			reader, err = nil, recoveredError(e)
 		}
 	}()
 
