@@ -2146,15 +2146,24 @@ func (d *stringDecrypter) decrypt(key []byte, m cryptMethod, ptr objptr, x strin
 	return string(s)
 }
 
-// unpad strips the PKCS#7 padding that AES encryption appends, leaving
-// data that does not end in a padding length as it is.
+// unpad strips the PKCS#7 padding that AES encryption appends. Data that
+// does not end in a padding length repeated that many times is left as it
+// is, since a writer that adds no padding can end its data in any byte.
 func unpad(b []byte) []byte {
-	if n := len(b); n > 0 {
-		if p := int(b[n-1]); p >= 1 && p <= aes.BlockSize && p <= n {
-			return b[:n-p]
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	p := int(b[n-1])
+	if p < 1 || p > aes.BlockSize || p > n {
+		return b
+	}
+	for _, c := range b[n-p:] {
+		if int(c) != p {
+			return b
 		}
 	}
-	return b
+	return b[:n-p]
 }
 
 func decryptStream(key []byte, m cryptMethod, ptr objptr, rd io.Reader) io.Reader {

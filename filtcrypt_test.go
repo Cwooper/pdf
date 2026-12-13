@@ -92,6 +92,9 @@ type cryptSpec struct {
 	// indirect writes /CF, its filter's /CFM, /StmF, and /StrF as indirect
 	// references.
 	indirect bool
+	// unpadded leaves AES data, which must then fill whole blocks, without
+	// its PKCS#7 padding.
+	unpadded bool
 }
 
 // padTest pads or cuts pw to 32 bytes (Algorithm 2, step a).
@@ -202,8 +205,10 @@ func (s cryptSpec) encrypt(key []byte, id int, data []byte) []byte {
 		c.XORKeyStream(out, data)
 		return out
 	}
-	pad := 16 - len(data)%16
-	data = append(bytes.Clone(data), bytes.Repeat([]byte{byte(pad)}, pad)...)
+	if !s.unpadded {
+		pad := 16 - len(data)%16
+		data = append(bytes.Clone(data), bytes.Repeat([]byte{byte(pad)}, pad)...)
+	}
 	out := append(bytes.Repeat([]byte{7}, 16), make([]byte, len(data))...)
 	b, _ := aes.NewCipher(k)
 	cipher.NewCBCEncrypter(b, out[:16]).CryptBlocks(out[16:], data)
@@ -307,6 +312,24 @@ func TestAESStringPadding(t *testing.T) {
 		r := openPDF(t, data)
 		if o := r.Outline(); len(o.Child) != 1 || o.Child[0].Title != title {
 			t.Errorf("Outline = %q, want one item titled %q", o.Child, title)
+		}
+	}
+}
+
+// TestAESUnpaddedData verifies that AES data written without padding is read
+// whole where its last byte only looks like a padding length, in a stream
+// and in a string, with and without bytes of /Length past the data.
+func TestAESUnpaddedData(t *testing.T) {
+	// Each ends in a line feed, a padding length of 10.
+	const content, title = "         BT (Hello world) Tj ET\n", "Chapter Sixteen\n"
+	for _, slop := range []int{0, 3} {
+		data := encryptedPDF(cryptSpec{V: 4, R: 4, bits: 128, unpadded: true, slop: slop}, content, title, "")
+		r := openPDF(t, data)
+		if got, err := io.ReadAll(r.Page(1).V.Key("Contents").Reader()); err != nil || string(got) != content {
+			t.Errorf("%d of slop: content = %q, %v; want %q", slop, got, err, content)
+		}
+		if o := r.Outline(); len(o.Child) != 1 || o.Child[0].Title != title {
+			t.Errorf("%d of slop: Outline = %q, want one item titled %q", slop, o.Child, title)
 		}
 	}
 }

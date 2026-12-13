@@ -74,6 +74,25 @@ func TestCBCReader(t *testing.T) {
 	}
 }
 
+// TestUnpad verifies that only a whole run of the padding length is
+// stripped, as pdf.js strips it.
+func TestUnpad(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"Doc Title" + strings.Repeat("\x07", 7), "Doc Title"},
+		{"0123456789abcdef" + strings.Repeat("\x10", 16), "0123456789abcdef"},
+		{"Doc Title" + strings.Repeat("\n", 7), "Doc Title" + strings.Repeat("\n", 7)},
+		{"0123456789abcd\x03\x02", "0123456789abcd\x03\x02"},
+		{"0123456789abcde\x00", "0123456789abcde\x00"},
+		{"0123456789abcde\x11", "0123456789abcde\x11"},
+		{"\x02", "\x02"},
+		{"", ""},
+	} {
+		if got := string(unpad([]byte(tc.in))); got != tc.want {
+			t.Errorf("unpad(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestCryptKeyDeterministicAndSaltAware(t *testing.T) {
 	k1 := cryptKey([]byte("secret"), cryptRC4, objptr{id: 1, gen: 0})
 	k2 := cryptKey([]byte("secret"), cryptRC4, objptr{id: 1, gen: 0})
