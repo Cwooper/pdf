@@ -543,10 +543,14 @@ func readPrevXrefs(r *Reader, table *xrefTable, first object, size int64) error 
 			return nil
 		}
 		seen[off] = true
-		next, err := readPrevXref(r, newBuffer(r.section(off, r.end), off), table, size)
+		b := newBuffer(r.section(off, r.end), off)
+		next, err := readPrevXref(r, b, table, size)
 		if err != nil {
 			return err
 		}
+		// Sections can lie inside one another's objects, each parse reading
+		// through the next, so each is charged as resolve charges an object.
+		r.spend(b.readOffset() - off)
 		prev = next
 	}
 	return nil

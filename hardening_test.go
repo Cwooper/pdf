@@ -148,6 +148,28 @@ func TestCyclicPrevChain(t *testing.T) {
 	})
 }
 
+// TestPrevChainParsesCharged verifies that the bytes each /Prev section
+// parses count against the decode budget: sections whose trailers each hold
+// an open string, which swallows every later section, made opening quadratic
+// in the file's size.
+func TestPrevChainParsesCharged(t *testing.T) {
+	const d = 3000
+	const section = "xref trailer <</Size 1 /Prev %010d /S ("
+	var b strings.Builder
+	b.WriteString("%PDF-1.4\n")
+	start, size := b.Len(), len(fmt.Sprintf(section, 0))
+	for i := range d - 1 {
+		fmt.Fprintf(&b, section, start+(i+1)*size)
+	}
+	b.WriteString("xref trailer <</Size 1 /S (")
+	b.WriteString(strings.Repeat(")>>x", d))
+	fmt.Fprintf(&b, "\nstartxref\n%d\n%%%%EOF\n", start)
+	var le LimitError
+	if err := openBytes([]byte(b.String())); !errors.As(err, &le) || le.Limit != "DecodeBudget" {
+		t.Errorf("NewReader on %d nested sections: got %v, want the decode budget reported", d, err)
+	}
+}
+
 // TestCyclicOutlineCombined verifies that an outline entry whose /First and
 // /Next both hold the entry itself, a direct cycle seen cannot catch,
 // terminates.
