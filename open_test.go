@@ -343,3 +343,45 @@ func TestXrefTableOverStream(t *testing.T) {
 		t.Errorf("text = %q, want %q", got, "Updated")
 	}
 }
+
+// TestFreeXrefEntryWins verifies that an update's table marking an object
+// free hides an older section's entry for it, table or stream, as pdf.js
+// keeps a free entry: the object was deleted.
+func TestFreeXrefEntryWins(t *testing.T) {
+	for name, base := range map[string][]byte{
+		"over a table": pagePDF("", streamObj(helloContent), "(deleted)"),
+		"over a stream": xrefStreamFile(
+			testObj{num: 1, body: "<< /Type /Catalog /Pages 2 0 R >>"},
+			testObj{num: 2, body: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+			testObj{num: 3, body: "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"},
+			testObj{num: 4, body: streamObj(helloContent)},
+			testObj{num: 5, body: "(deleted)"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var prev int
+			fmt.Sscanf(string(base[bytes.LastIndex(base, []byte("startxref")):]), "startxref\n%d", &prev)
+			data := fmt.Appendf(slices.Clone(base), "xref\n0 1\n0000000000 65535 f \n5 1\n0000000000 00001 f \ntrailer\n<< /Size 7 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n",
+				prev, len(base))
+			r := openPDF(t, data)
+			if v := r.resolve(objptr{}, objptr{5, 0}); !v.IsNull() {
+				t.Errorf("deleted object 5 resolves to %v, want null", v)
+			}
+			if got := contentText(r.Page(1)); got != "Hello" {
+				t.Errorf("text = %q, want %q", got, "Hello")
+			}
+		})
+	}
+}
+
+// TestFreeXrefHeadNumberedOne verifies that an update whose free head is
+// numbered 1 does not hide object 1, the catalog.
+func TestFreeXrefHeadNumberedOne(t *testing.T) {
+	base := pagePDF("", streamObj(helloContent))
+	var prev int
+	fmt.Sscanf(string(base[bytes.LastIndex(base, []byte("startxref")):]), "startxref\n%d", &prev)
+	data := fmt.Appendf(slices.Clone(base), "xref\n1 1\n0000000000 65535 f \ntrailer\n<< /Size 5 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n",
+		prev, len(base))
+	if got := contentText(openPDF(t, data).Page(1)); got != "Hello" {
+		t.Errorf("text = %q, want %q", got, "Hello")
+	}
+}

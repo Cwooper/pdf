@@ -140,6 +140,10 @@ type xref struct {
 	offset   int64
 }
 
+// freeXref is the entry of a free object. It is set, so that an older
+// section cannot fill the slot, and resolves to null.
+var freeXref = xref{ptr: objptr{0, 65535}}
+
 // Limits applied to values read out of a PDF file. Every one of these is
 // attacker controlled, and without a bound a file of a few hundred bytes can
 // drive a multi-gigabyte allocation or an out-of-range slice index.
@@ -711,7 +715,7 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) er
 			}
 			switch v1 {
 			case 0:
-				table.put(x, xref{ptr: objptr{0, 65535}})
+				table.put(x, freeXref)
 			case 1:
 				if v2 < 0 {
 					return fmt.Errorf("negative offset in xref stream entry %d", x)
@@ -812,13 +816,23 @@ func readXrefTableData(b *buffer, table *xrefTable) error {
 			if off < 0 {
 				return fmt.Errorf("malformed xref table: negative offset %d", off)
 			}
+			// Some writers number the free head 1; pdf.js reads it as object
+			// 0 (xref.js readXRefTable), or it would hide object 1.
+			if i == 0 && alloc == "f" && start == 1 {
+				start = 0
+			}
 			x := uint32(start + i)
+			if table.get(x).ptr != (objptr{}) {
+				continue
+			}
 			if table.n >= maxXrefEntries {
 				return fmt.Errorf("malformed xref table: more than %d entries", maxXrefEntries)
 			}
-			if alloc == "n" && table.get(x).ptr == (objptr{}) {
-				table.put(x, xref{ptr: objptr{x, uint16(gen)}, offset: int64(off)})
+			e := freeXref
+			if alloc == "n" {
+				e = xref{ptr: objptr{x, uint16(gen)}, offset: int64(off)}
 			}
+			table.put(x, e)
 		}
 	}
 	return nil
