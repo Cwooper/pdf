@@ -326,6 +326,73 @@ func TestUnreadGlyphNames(t *testing.T) {
 	}
 }
 
+// cidFont returns a CIDFontType2 dictionary in the Adobe character
+// collection ordering, with entries added.
+func cidFont(ordering, entries string) string {
+	return "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) /Ordering (" + ordering +
+		") /Supplement 0 >> /FontDescriptor " + fontDescriptor + " " + entries + " >>"
+}
+
+// cmapObj returns an embedded CMap stream object holding body.
+func cmapObj(body string) string {
+	return fmt.Sprintf("<< /Type /CMap /CMapName /X /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /Length %d >>\nstream\n%s\nendstream", len(body), body)
+}
+
+// TestType0WithoutToUnicode verifies each branch of type0Encoding's rule for
+// a font with no ToUnicode that maps a code.
+func TestType0WithoutToUnicode(t *testing.T) {
+	const (
+		junk     = "\x9e\x07)\xd3q\x81\x00\xfa\xc4\x1b" // a stray ")", as in pdf.js issue8061.pdf
+		empty    = "1 begincodespacerange <0000> <ffff> endcodespacerange"
+		rejected = empty + " endbfchar"
+		oneByte  = "1 begincodespacerange <00> <ff> endcodespacerange"
+		fact     = "<0046006100630074003a>"
+
+		twoByteCMap = empty + " 1 begincidrange <0000> <ffff> 0 endcidrange"
+		mixedCMap   = "2 begincodespacerange <00> <7f> <8000> <ffff> endcodespacerange 1 begincidrange <00> <7f> 0 endcidrange"
+		noCodeCMap  = "/Identity-H usecmap"
+	)
+	identity, japan, gb := cidFont("Identity", "/DW 500"), cidFont("Japan1", "/DW 500"), cidFont("GB1", "/DW 500")
+	for _, tc := range []struct{ name, entries, descendant, toUnicode, cmap, codes, want string }{
+		{"no ToUnicode", "/Encoding /Identity-H", identity, "", "", "<00410042>", "AB"},
+		{"no ToUnicode, Identity-V", "/Encoding /Identity-V", identity, "", "", "<00410042>", "AB"},
+		{"ToUnicode a name, Encoding a CMap stream", "/Encoding 7 0 R /ToUnicode /Identity-H", identity, "", twoByteCMap, "<00410042>", "AB"},
+		{"a junk ToUnicode", "/Encoding /Identity-H /ToUnicode 6 0 R", identity, junk, "", fact, "Fact:"},
+		{"a ToUnicode that maps no code", "/Encoding /Identity-H /ToUnicode 6 0 R", identity, empty, "", fact, "Fact:"},
+		{"a ToUnicode the parser rejects", "/Encoding /Identity-H /ToUnicode 6 0 R", identity, rejected, "", fact, "Fact:"},
+		{"a surrogate and a code past the codespace", "/Encoding /Identity-H", identity, "", "", "<d8000041 42>", "\ufffdA\ufffd"},
+		{"an embedded CMap of one- and two-byte codes", "/Encoding 7 0 R", identity, "", mixedCMap, "<61 8041 62 ff>", "a\u8041b\ufffd"},
+		{"an embedded CMap with no codespace", "/Encoding 7 0 R", identity, "", noCodeCMap, "<00410042>", "AB"},
+		{"an Adobe CJK collection", "/Encoding /Identity-H /ToUnicode 6 0 R", japan, empty, "", "<0b700b71>", "\ufffd\ufffd"},
+		{"an Adobe CJK collection, a one-byte codespace", "/Encoding /Identity-H /ToUnicode 6 0 R", japan, oneByte, "", "<0b700b71>", "\ufffd\ufffd"},
+		{"an Adobe CJK collection, no ToUnicode", "/Encoding /Identity-V", japan, "", "", "<0b700b71>", "\ufffd\ufffd"},
+		{"an Adobe CJK collection, ToUnicode the name Identity-H", "/Encoding /Identity-H /ToUnicode /Identity-H", japan, "", "", "<0b70>", "\u0b70"},
+		{"an Adobe CJK collection, an embedded CMap", "/Encoding 7 0 R", japan, "", mixedCMap, "<e0e0e0 636d>", "\ufffd\ufffd\ufffdcm"},
+		{"UniGB-UCS2-H under a junk ToUnicode", "/Encoding /UniGB-UCS2-H /ToUnicode 6 0 R", gb, junk, "", "<4e2d6587>", "中文"},
+		{"GBK-EUC-H under a ToUnicode that maps no code", "/Encoding /GBK-EUC-H /ToUnicode 6 0 R", gb, empty, "", "<d6d0cec4>", "中文"},
+		{"another predefined CMap", "/Encoding /90ms-RKSJ-H", japan, "", "", "<4142>", "AB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fontPage(t, "BT /F1 12 Tf "+tc.codes+" Tj ET",
+				"<< /Type /Font /Subtype /Type0 /BaseFont /X "+tc.entries+" /DescendantFonts ["+tc.descendant+"] >>",
+				streamObj(tc.toUnicode), cmapObj(tc.cmap)).Page(1)
+			if got := contentText(p); got != tc.want {
+				t.Errorf("Content text = %q, want %q", got, tc.want)
+			}
+			// Bytes kept as they are may not be UTF-8.
+			if got, err := p.GetPlainText(nil); err != nil || string([]rune(got)) != "\n"+tc.want {
+				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\n"+tc.want)
+			}
+		})
+	}
+	// Each code is one glyph, advancing by the width of one.
+	r := fontPage(t, "BT /F1 12 Tf <61 8041 62> Tj ET", "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding 7 0 R /DescendantFonts ["+identity+"] >>",
+		streamObj(""), cmapObj(mixedCMap))
+	if got, want := glyphXs(r.Page(1)), `"a"@0.00 "聁"@6.00 "b"@12.00`; got != want {
+		t.Errorf("glyphs = %s, want %s", got, want)
+	}
+}
+
 // glyphXs returns each Text of p as its string and X, to 0.01 pt.
 func glyphXs(p Page) string {
 	var b strings.Builder
@@ -406,9 +473,8 @@ func TestCIDWidthsShared(t *testing.T) {
 	if got := allocated(func() { text = r.Page(1).Content().Text }); got > 32<<20 {
 		t.Errorf("Content allocated %d MB", got>>20)
 	}
-	// Each two-byte code decodes to two runes sharing its width.
-	if len(text) != 2*fonts || text[2*fonts-2].X != 5*(fonts-1) {
-		t.Fatalf("Content shows %d glyphs; want %d, the last code at X %d", len(text), 2*fonts, 5*(fonts-1))
+	if len(text) != fonts || text[fonts-1].X != 5*(fonts-1) {
+		t.Fatalf("Content shows %d glyphs; want %d, the last code at X %d", len(text), fonts, 5*(fonts-1))
 	}
 	f := r.Page(1).Font("F0")
 	var w float64
@@ -469,8 +535,7 @@ func TestFontsParsedOncePerReader(t *testing.T) {
 	first := allocated(func() { r.Page(1).Content() })
 	rest := allocated(func() {
 		for i := 2; i <= pages; i++ {
-			// Each two-byte code decodes to two runes sharing its width.
-			if got := r.Page(i).Content().Text; len(got) != 4 || got[2].X-got[0].X != 6 {
+			if got := r.Page(i).Content().Text; len(got) != 2 || got[1].X-got[0].X != 6 {
 				t.Fatalf("page %d texts %v, want two codes 6 apart", i, got)
 			}
 		}

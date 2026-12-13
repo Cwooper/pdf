@@ -480,10 +480,12 @@ type fontMetrics struct {
 	identity    bool        // for a Type0 font, codes are CIDs
 }
 
-// cidMetrics holds the widths of a CIDFont.
 type cidMetrics struct {
 	dw   float64
 	runs []widthRun // sorted by first
+	// adobeCJK marks one of the four Adobe collections whose CIDs are not
+	// Unicode values.
+	adobeCJK bool
 }
 
 type widthRun struct {
@@ -492,7 +494,7 @@ type widthRun struct {
 	ws          []float64 // widths of first..last
 }
 
-// cidMetricsOf returns the widths of Type0 font f's descendant font, read
+// cidMetricsOf returns the metrics of Type0 font f's descendant font, read
 // once per Reader however many Type0 fonts share it.
 func cidMetricsOf(f Value) *cidMetrics {
 	fonts := f.Key("DescendantFonts")
@@ -505,9 +507,14 @@ func cidMetricsOf(f Value) *cidMetrics {
 	return load()
 }
 
-// loadCIDMetrics reads the /DW and /W of CIDFont d.
 func loadCIDMetrics(d Value) *cidMetrics {
 	m := &cidMetrics{dw: 1000}
+	if info := d.Key("CIDSystemInfo"); info.Key("Registry").RawString() == "Adobe" {
+		switch info.Key("Ordering").RawString() {
+		case "GB1", "CNS1", "Japan1", "Korea1":
+			m.adobeCJK = true
+		}
+	}
 	if dw := d.Key("DW"); dw.Kind() == Integer || dw.Kind() == Real {
 		m.dw = dw.Float64()
 	}
@@ -662,24 +669,93 @@ func (f Font) getEncoder() TextEncoding {
 }
 
 // type0Encoding decodes a Type0 font through its ToUnicode cmap whatever its
-// /Encoding names, since the cmap is the only map to Unicode it has.
+// /Encoding names, since the cmap is the only map to Unicode it has. With no
+// cmap that maps a code, a missing, rejected, or empty one alike, it follows
+// pdf.js's buildToUnicode as far as the tables here reach; each branch below
+// says where it parts.
 func (f Font) type0Encoding() TextEncoding {
 	toUnicode := f.V.Key("ToUnicode")
 	if toUnicode.Kind() == Stream {
-		if m := toUnicode.r.toUnicodeCmap(toUnicode); m != nil {
+		if m := toUnicode.r.streamCmap(toUnicode); m.mapsAny() {
 			return m
 		}
 	}
 	enc := f.V.Key("Encoding")
-	switch {
-	case enc.Kind() == Name && enc.Name() == "UniGB-UCS2-H":
+	embedded := enc.Kind() == Stream
+	switch name := enc.Name(); {
+	case name == "UniGB-UCS2-H":
 		return &ucs2Encoder{}
-	case enc.Kind() == Name && (enc.Name() == "GBK-EUC-H" || enc.Name() == "GBK-EUC-V"):
+	case name == "GBK-EUC-H" || name == "GBK-EUC-V":
 		return gbkEncoder{}
-	case toUnicode.Kind() != Stream && (enc.Kind() == Null || enc.Kind() == Name && enc.Name() == "Identity-H"):
+	case enc.Kind() == Null && toUnicode.Kind() != Stream:
+		// pdf.js shows no text of a font with no /Encoding; this is the
+		// decoding it has had here.
 		return &byteEncoder{table: &pdfDocEncoding}
+	case !embedded && !isIdentityCMap(name):
+		// Mostly a predefined CMap of another encoding, whose codes no
+		// table here reads.
+		return &nopEncoder{}
 	}
-	return &nopEncoder{}
+	// pdf.js takes /ToUnicode /Identity-H at its word in any collection.
+	cjk := false
+	if !isIdentityCMap(toUnicode.Name()) {
+		orSkip(func() { cjk = cidMetricsOf(f.V).adobeCJK })
+	}
+	switch {
+	case !cjk && embedded:
+		return &cidEncoder{embeddedCodes(enc), true}
+	case !cjk:
+		return &cidEncoder{twoByteCodes, true}
+	case embedded:
+		// Mostly a copy of a predefined CMap, read as one is above: its
+		// bytes keep what ASCII its codes hold.
+		return &nopEncoder{}
+	}
+	// pdf.js maps these CIDs through Adobe's UCS2 CMaps, which are not here.
+	return &cidEncoder{twoByteCodes, false}
+}
+
+func isIdentityCMap(name string) bool {
+	return name == "Identity-H" || name == "Identity-V"
+}
+
+// A cidEncoder decodes the codes of a Type0 font that has no map to Unicode,
+// cut as its CMap's codespace cuts them: each as the character of its own
+// value, which is pdf.js's identity map, or else each as U+FFFD.
+type cidEncoder struct {
+	codes    *cmap // read for its codespace alone
+	identity bool
+}
+
+func (e *cidEncoder) Decode(raw string) string {
+	return string(e.appendRunes(nil, raw, math.MaxInt))
+}
+
+func (e *cidEncoder) appendRunes(r []rune, raw string, limit int) []rune {
+	for len(raw) > 0 && len(r) < limit {
+		n := e.codes.codeLen(raw)
+		c := noRune
+		if v := rune(beUint(raw[:n])); e.identity && n > 0 && utf8.ValidRune(v) {
+			c = v
+		}
+		r = append(r, c)
+		raw = raw[max(1, n):]
+	}
+	return r
+}
+
+// twoByteCodes is the codespace of Identity-H and Identity-V.
+var twoByteCodes = &cmap{space: [4][]byteRange{1: {{"\x00\x00", "\xff\xff"}}}}
+
+// embeddedCodes returns the cmap of v, a Type0 font's embedded CMap stream,
+// for its codespace, or twoByteCodes if it fails to read or gives none.
+func embeddedCodes(v Value) *cmap {
+	var m *cmap
+	orSkip(func() { m = v.r.streamCmap(v) })
+	if m == nil || len(m.space[0])+len(m.space[1])+len(m.space[2])+len(m.space[3]) == 0 {
+		return twoByteCodes
+	}
+	return m
 }
 
 // simpleEncoding decodes a simple font's codes in the order of PDF 32000
@@ -697,7 +773,7 @@ func (f Font) simpleEncoding() TextEncoding {
 	var m *cmap
 	orSkip(func() {
 		if toUnicode := f.V.Key("ToUnicode"); toUnicode.Kind() == Stream {
-			m = toUnicode.r.toUnicodeCmap(toUnicode)
+			m = toUnicode.r.streamCmap(toUnicode)
 		}
 	})
 	if m == nil {
@@ -1118,6 +1194,12 @@ func (m *cmap) appendRunes(r []rune, raw string, limit int) []rune {
 	return r
 }
 
+// mapsAny reports whether m maps any code; pdf.js reads a ToUnicode that maps
+// none as absent (evaluator.js:3428).
+func (m *cmap) mapsAny() bool {
+	return m != nil && len(m.bfchar)+len(m.bfrange) > 0
+}
+
 // codeLen returns the length of the code raw starts with, or 0 if no
 // codespace range holds it.
 func (m *cmap) codeLen(raw string) int {
@@ -1224,22 +1306,22 @@ func operandCount(stk *Stack, n, per int) int {
 	return n
 }
 
-// readCmap reads and parses a font's ToUnicode stream. The stream is read
-// here, outside the recovery in parseCmap: one that cannot be read at all, for
-// an unsupported filter or corrupt data, is reported the way any other
-// unreadable stream is, so that a Type0 font, which has no other map to
-// Unicode, fails rather than silently decode text with no cmap.
+// readCmap reads and parses a cmap stream, most often a font's ToUnicode. The
+// stream is read here, outside the recovery in parseCmap: one that cannot be
+// read at all, for an unsupported filter or corrupt data, is reported the way
+// any other unreadable stream is, so that a Type0 font, which has no other map
+// to Unicode, fails rather than silently decode text with no cmap.
 func readCmap(toUnicode Value) *cmap {
 	data, err := io.ReadAll(newLimitedReader(toUnicode.Reader(), maxInterpretBytes))
 	if err != nil {
-		panic(fmt.Errorf("reading ToUnicode cmap: %w", err))
+		panic(fmt.Errorf("reading cmap: %w", err))
 	}
 	return parseCmap(memoryStream(data))
 }
 
-// toUnicodeCmap returns the cmap in ToUnicode stream v, parsed once per
-// Reader however many fonts and pages share it.
-func (r *Reader) toUnicodeCmap(v Value) *cmap {
+// streamCmap returns the cmap in stream v, a font's ToUnicode or embedded
+// CMap, parsed once per Reader however many fonts and pages share it.
+func (r *Reader) streamCmap(v Value) *cmap {
 	load := func() *cmap { return readCmap(v) }
 	ptr := v.data.(stream).ptr
 	if ptr == (objptr{}) {
@@ -1391,6 +1473,8 @@ func cidCodeLen(enc TextEncoding, raw string) int {
 	switch e := enc.(type) {
 	case *cmap:
 		return max(1, e.codeLen(raw))
+	case *cidEncoder:
+		return max(1, e.codes.codeLen(raw))
 	case gbkEncoder:
 		return gbkCodeLen(raw)
 	}
