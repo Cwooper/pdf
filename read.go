@@ -447,17 +447,11 @@ func openAt(f io.ReaderAt, size int64, o Options) (r *Reader, err error) {
 		return nil, fmt.Errorf("not a PDF file: invalid header")
 	}
 	end := size
-	// Acrobat takes the last startxref in the last 1,024 bytes, whatever
-	// follows it; the byte before them is read for the line break a
-	// startxref first in them needs.
-	const endChunk = 1024
-	chunk := min(endChunk+1, end)
-	buf = make([]byte, chunk)
-	if _, err := f.ReadAt(buf, end-chunk); err != nil && err != io.EOF {
+	pos, err := findStartxref(f, end)
+	if err != nil {
 		return nil, fmt.Errorf("not a PDF file: %w", err)
 	}
-	i := findLastLine(buf, "startxref")
-	if i < 0 {
+	if pos < 0 {
 		return nil, fmt.Errorf("malformed PDF file: missing final startxref")
 	}
 
@@ -470,7 +464,6 @@ func openAt(f io.ReaderAt, size int64, o Options) (r *Reader, err error) {
 	r.cache.limit = max(minDecodeBudget, decodeBudgetRatio*size)
 	r.cache.budget.Store(r.cache.limit)
 	r.cache.glyphs.Store(o.Limits.orDefaults().DocGlyphs)
-	pos := end - chunk + int64(i)
 	b := newBuffer(io.NewSectionReader(f, pos, end-pos), pos)
 	b.allowEOF = true
 	if b.readToken() != keyword("startxref") {
@@ -845,6 +838,30 @@ func validHeader(buf []byte) bool {
 		return minor >= '0' && minor <= '9'
 	}
 	return false
+}
+
+// findStartxref returns the offset of the last startxref line in f's first
+// end bytes, or -1 if there is none. Like pdf.js (document.js startXRef), it
+// steps back through the whole file a chunk at a time, whatever follows
+// %%EOF; chunks overlap by all but a byte of a startxref line, so one that
+// straddles two lies whole in the earlier.
+func findStartxref(f io.ReaderAt, end int64) (int64, error) {
+	const chunk = 1024
+	const overlap = int64(len("\nstartxref\n") - 1)
+	buf := make([]byte, chunk)
+	for hi := end; ; hi -= chunk - overlap {
+		lo := max(0, hi-chunk)
+		n, err := f.ReadAt(buf[:hi-lo], lo)
+		if err != nil && err != io.EOF {
+			return -1, err
+		}
+		if i := findLastLine(buf[:n], "startxref"); i >= 0 {
+			return lo + int64(i), nil
+		}
+		if lo == 0 {
+			return -1, nil
+		}
+	}
 }
 
 func findLastLine(buf []byte, s string) int {

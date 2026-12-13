@@ -43,10 +43,8 @@ func TestNewReaderRejectsInvalidHeader(t *testing.T) {
 }
 
 // TestLenientFileEnd verifies that a file opens with bytes after its %%EOF,
-// or with none at all, so long as its last startxref lies in the last 1,024
-// bytes.
+// however many, or with none at all.
 func TestLenientFileEnd(t *testing.T) {
-	const window = 1024
 	for _, name := range []string{"pdf20.pdf", "ascii85_flate_chain.pdf", "rc4-40.pdf"} {
 		data, err := os.ReadFile("testdata/" + name)
 		if err != nil {
@@ -57,25 +55,26 @@ func TestLenientFileEnd(t *testing.T) {
 		tests := []struct {
 			name string
 			data []byte
-			ok   bool
 		}{
-			{"junk after %%EOF", slices.Concat(data, []byte("<signature>\r\n trailing junk")), true},
-			{"nulls after %%EOF", slices.Concat(data, make([]byte, 512)), true},
-			{"no %%EOF", bytes.TrimSuffix(bytes.TrimRight(data, "\r\n"), []byte("%%EOF")), true},
-			{"a stray startxref after the last", slices.Concat(data, []byte("startxref")), true},
-			{"no line after startxref", bytes.TrimRight(bytes.TrimSuffix(bytes.TrimRight(data, "\r\n"), []byte("%%EOF")), "\r\n"), true},
-			{"startxref first in the window", slices.Concat(data, make([]byte, window-len(tail))), true},
-			{"startxref before the window", slices.Concat(data, make([]byte, window-len(tail)+1)), false},
+			{"junk after %%EOF", slices.Concat(data, []byte("<signature>\r\n trailing junk"))},
+			{"nulls after %%EOF", slices.Concat(data, make([]byte, 512))},
+			{"no %%EOF", bytes.TrimSuffix(bytes.TrimRight(data, "\r\n"), []byte("%%EOF"))},
+			{"a stray startxref after the last", slices.Concat(data, []byte("startxref"))},
+			{"no line after startxref", bytes.TrimRight(bytes.TrimSuffix(bytes.TrimRight(data, "\r\n"), []byte("%%EOF")), "\r\n")},
+		}
+		// The search reads 1,024-byte chunks back from the end, each starting
+		// 1,014 bytes before the last: these put the startxref line across the
+		// first two chunk boundaries at every alignment.
+		for _, boundary := range []int{1024, 1024 + 1014} {
+			for back := boundary - 12; back <= boundary+12; back++ {
+				tests = append(tests, struct {
+					name string
+					data []byte
+				}{fmt.Sprintf("startxref %d bytes from the end", back), slices.Concat(data, make([]byte, back-len(tail)))})
+			}
 		}
 		for _, tt := range tests {
 			t.Run(name+" "+tt.name, func(t *testing.T) {
-				_, err := NewReader(bytes.NewReader(tt.data), int64(len(tt.data)))
-				if !tt.ok {
-					if err == nil || !strings.Contains(err.Error(), "startxref") {
-						t.Errorf("err = %v, want missing startxref", err)
-					}
-					return
-				}
 				if got := fileText(t, tt.data); got != want {
 					t.Errorf("text = %q, want %q", got, want)
 				}
@@ -221,5 +220,55 @@ func TestTrailerSizeTooSmall(t *testing.T) {
 	data := bytes.Replace(pagePDF("", streamObj(helloContent)), []byte("/Size 5"), []byte("/Size 1"), 1)
 	if got := contentFileText(t, data); got != "Hello" {
 		t.Errorf("text = %q, want %q", got, "Hello")
+	}
+}
+
+// TestStartxrefFarFromEnd verifies that padding or junk after %%EOF, here
+// past the last 1,024 bytes Acrobat searches, never hides the startxref, as
+// in pdf.js, poppler, and MuPDF.
+func TestStartxrefFarFromEnd(t *testing.T) {
+	data := pagePDF("", streamObj(helloContent))
+	for _, tc := range []struct {
+		name string
+		tail []byte
+	}{{"nulls", make([]byte, 2048)}, {"junk", bytes.Repeat([]byte("junk\n"), 2200)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := contentFileText(t, slices.Concat(data, tc.tail)); got != "Hello" {
+				t.Errorf("text = %q, want %q", got, "Hello")
+			}
+		})
+	}
+}
+
+// A countingReaderAt records the bytes read through it and the furthest
+// offset a read reached.
+type countingReaderAt struct {
+	r        io.ReaderAt
+	n, reach int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.n += int64(len(p))
+	c.reach = max(c.reach, off+int64(len(p)))
+	return c.r.ReadAt(p, off)
+}
+
+// TestStartxrefSearchBounded verifies that a file with no startxref is
+// refused having read each byte of its declared size about once, and none
+// past it.
+func TestStartxrefSearchBounded(t *testing.T) {
+	data := pagePDF("", streamObj(helloContent))
+	i := bytes.LastIndex(data, []byte("startxref"))
+	body := slices.Concat(data[:i], make([]byte, 1<<20))
+	rd := &countingReaderAt{r: bytes.NewReader(slices.Concat(body, data[i:]))}
+	size := int64(len(body))
+	if _, err := NewReader(rd, size); err == nil || !strings.Contains(err.Error(), "startxref") {
+		t.Errorf("err = %v, want missing startxref", err)
+	}
+	if rd.reach > size {
+		t.Errorf("read up to %d, past the declared size %d", rd.reach, size)
+	}
+	if most := size + size/100 + 1<<12; rd.n > most {
+		t.Errorf("read %d bytes of %d, want at most %d", rd.n, size, most)
 	}
 }
