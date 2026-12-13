@@ -1740,15 +1740,10 @@ func (r *Reader) cryptFilters(encrypt dict, V int64) (str, stm, eff cryptMethod,
 	}
 	filters = map[name]cryptMethod{"Identity": cryptNone}
 	cf, _ := encrypt["CF"].(dict)
-	for n, x := range cf {
-		// An entry no stream may name fails nothing.
-		func() {
-			defer func() { _ = recover() }()
-			param, _ := r.resolve(objptr{}, x).data.(dict)
-			if m, ok := cryptFilterMethod(r.resolvedDict(param), V); ok && n != "Identity" {
-				filters[n] = m
-			}
-		}()
+	for n := range cf {
+		if m, ok := cryptFilterMethod(r.cryptFilter(cf, n), V); ok && n != "Identity" {
+			filters[n] = m
+		}
 	}
 	pick := func(key, def name) (cryptMethod, error) {
 		n := def
@@ -1778,21 +1773,29 @@ func (r *Reader) cryptFilters(encrypt dict, V int64) (str, stm, eff cryptMethod,
 	return
 }
 
+// cryptFilter returns entry n of the /CF dictionary cf, or nil for one that
+// is missing or fails to read: an entry no stream names fails nothing.
+func (r *Reader) cryptFilter(cf dict, n name) (param dict) {
+	defer func() {
+		if recover() != nil {
+			param = nil
+		}
+	}()
+	param, _ = r.resolve(objptr{}, cf[n]).data.(dict)
+	return r.resolvedDict(param)
+}
+
 // cryptFilterMethod returns the method of a crypt filter dictionary, if a
-// V4 or V5 file may use it: V4 takes RC4 (V2) and AES-128 (AESV2) under a
-// 128-bit key, V5 AES-256 (AESV3).
+// V4 or V5 file may use it: V4 takes RC4 (V2) and AES-128 (AESV2), V5
+// AES-256 (AESV3). A V4 filter's /Length gates nothing; v4KeyBits reads it.
 func cryptFilterMethod(param dict, V int64) (cryptMethod, bool) {
 	// EFOpen asks for the password when an attachment opens; the key is the
 	// same.
 	if a := param["AuthEvent"]; a != nil && a != name("DocOpen") && a != name("EFOpen") {
 		return 0, false
 	}
-	keyLen := int64(maxKeyBits / 8)
-	if V == 5 {
-		keyLen = aes256KeyLen
-	}
 	// Writers give the key length in bytes or in bits.
-	if l := param["Length"]; l != nil && l != keyLen && l != keyLen*8 {
+	if l := param["Length"]; V == 5 && l != nil && l != int64(aes256KeyLen) && l != int64(aes256KeyLen*8) {
 		return 0, false
 	}
 	switch cfm := param["CFM"]; {
@@ -1867,13 +1870,11 @@ func saslPrep(s string) string {
 // user password and then as the owner password (Algorithms 2, 6, and 7).
 func (r *Reader) rc4FileKey(encrypt dict, V, R int64, clearMetadata bool, password string) ([]byte, error) {
 	n, _ := encrypt["Length"].(int64)
-	if n == 0 {
+	switch {
+	case n == 0 && V == 4:
+		n = r.v4KeyBits(encrypt)
+	case n == 0:
 		n = minKeyBits
-	}
-	if V == 4 {
-		// cryptFilterMethod allows only 128-bit crypt filters, whatever
-		// /Length says, and a shorter key fails aes.NewCipher.
-		n = maxKeyBits
 	}
 	if n%8 != 0 || n > maxKeyBits || n < minKeyBits {
 		return nil, fmt.Errorf("malformed PDF: %d-bit encryption key", n)
@@ -1903,14 +1904,38 @@ func (r *Reader) rc4FileKey(encrypt dict, V, R int64, clearMetadata bool, passwo
 		s.keyLen = minKeyBits / 8
 	}
 	for _, pw := range passwordBytes(password, R) {
-		if key, ok := s.userKey(pw); ok {
-			return key, nil
+		key, ok := s.userKey(pw)
+		if !ok {
+			key, ok = s.userKey(s.ownerToUser(pw))
 		}
-		if key, ok := s.userKey(s.ownerToUser(pw)); ok {
-			return key, nil
+		if !ok {
+			continue
 		}
+		if V == 4 && len(key) < md5.Size {
+			// Acrobat pads a short V4 key with zeros before deriving object
+			// keys, RC4 and AES alike, which no specification says (pdf.js
+			// issue 19484); every V4 object key is then 16 bytes.
+			key = append(key, make([]byte, md5.Size-len(key))...)
+		}
+		return key, nil
 	}
 	return nil, ErrInvalidPassword
+}
+
+// v4KeyBits returns the key length of a V4 file whose encryption dictionary
+// gives none, as pdf.js finds it: the /Length of the crypt filter /StmF
+// names, which writers give in bytes or in bits, or else 128.
+func (r *Reader) v4KeyBits(encrypt dict) int64 {
+	cf, _ := encrypt["CF"].(dict)
+	stmF, _ := encrypt["StmF"].(name)
+	n, _ := r.cryptFilter(cf, stmF)["Length"].(int64)
+	switch {
+	case n == 0:
+		return maxKeyBits
+	case n > 0 && n < minKeyBits:
+		return n * 8
+	}
+	return n
 }
 
 // rc4Params are a V1 to V4 file's Standard security handler entries.

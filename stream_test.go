@@ -165,7 +165,7 @@ func TestCryptFilterMethod(t *testing.T) {
 		{dict{"CFM": name("AESV2"), "AuthEvent": name("EFOpen")}, 4, cryptAESV2, true},
 		{dict{"CFM": name("AESV3"), "Length": int64(32)}, 5, cryptAESV3, true},
 		{dict{"CFM": name("AESV3"), "Length": int64(256)}, 5, cryptAESV3, true},
-		{dict{"CFM": name("AESV2"), "Length": int64(8)}, 4, 0, false},
+		{dict{"CFM": name("AESV2"), "Length": int64(5)}, 4, cryptAESV2, true},
 		{dict{"CFM": name("AESV3"), "Length": int64(16)}, 5, 0, false},
 		{dict{"CFM": name("AESV2"), "AuthEvent": name("Other")}, 4, 0, false},
 		{dict{"CFM": name("None")}, 4, 0, false},

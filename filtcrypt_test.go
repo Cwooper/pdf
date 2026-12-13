@@ -73,6 +73,7 @@ const testID = "0123456789abcdef"
 // spec rather than shared with the reader, so that a mistake there shows.
 type cryptSpec struct {
 	V, R, bits int    // AESV2 when V is 4, AESV3 when 5, else RC4
+	length     int    // the dictionary's /Length where it is not bits; negative for none
 	rc4CF      bool   // with V 4, the V2 (RC4) crypt filter instead of AESV2
 	cfLength   string // the crypt filter's /Length, if any
 	noMetadata bool   // /EncryptMetadata false, with a metadata stream
@@ -188,6 +189,10 @@ func (s cryptSpec) userEntry(key []byte) []byte {
 // encrypt encrypts data as object id's (Algorithm 1; V 5 takes the file
 // key as it is).
 func (s cryptSpec) encrypt(key []byte, id int, data []byte) []byte {
+	if s.V == 4 && len(key) < 16 {
+		// Acrobat's padding, which no specification has (pdf.js issue 19484).
+		key = append(bytes.Clone(key), make([]byte, 16-len(key))...)
+	}
 	h := md5.New()
 	h.Write(key)
 	h.Write([]byte{byte(id), byte(id >> 8), byte(id >> 16), 0, 0})
@@ -241,7 +246,13 @@ func encryptedPDF(s cryptSpec, content, title, pageExtra string) []byte {
 	if s.sealed(strF) {
 		titleStr = s.encrypt(key, 6, titleStr)
 	}
-	enc := fmt.Sprintf("<< /Filter /Standard /V %d /R %d /Length %d /O <%x> /U <%x> /P -4", s.V, s.R, s.bits, O, s.userEntry(key))
+	enc := fmt.Sprintf("<< /Filter /Standard /V %d /R %d /O <%x> /U <%x> /P -4", s.V, s.R, O, s.userEntry(key))
+	switch {
+	case s.length == 0:
+		enc += fmt.Sprintf(" /Length %d", s.bits)
+	case s.length > 0:
+		enc += fmt.Sprintf(" /Length %d", s.length)
+	}
 	var extra []string
 	if s.V == 4 {
 		cfLength := ""
@@ -348,13 +359,41 @@ func checkDecrypts(t *testing.T, s cryptSpec) {
 	}
 }
 
-// TestCryptFilterLengthBits verifies that a crypt filter's /Length is
-// accepted in bits as well as in bytes.
-func TestCryptFilterLengthBits(t *testing.T) {
-	for _, l := range []string{"16", "128"} {
-		t.Run(l, func(t *testing.T) {
-			checkDecrypts(t, cryptSpec{V: 4, R: 4, bits: 128, cfLength: l})
-		})
+// TestV4KeyLength verifies the V4 key length v4KeyBits finds, its zero
+// padding, and the lengths refused.
+func TestV4KeyLength(t *testing.T) {
+	const wrongKey, badLength = "invalid password", "malformed PDF: 256-bit"
+	for _, tc := range []struct {
+		bits, length int
+		cfLength     string
+		err          string
+	}{
+		{40, 0, "5", ""}, // Acrobat's own, pdf.js issue19484_1.pdf
+		{48, 0, "6", ""},
+		{40, 0, "", ""},
+		{40, 0, "16", ""},
+		{128, 0, "5", ""},
+		{40, -1, "5", ""},
+		{40, -1, "40", ""},
+		{128, -1, "16", ""},
+		{128, -1, "128", ""},
+		{128, -1, "", ""},
+		{40, 128, "5", wrongKey},
+		{128, 40, "", wrongKey},
+		{40, -1, "", wrongKey},
+		{128, 256, "", badLength},
+		{128, -1, "32", badLength},
+	} {
+		for _, rc4CF := range []bool{true, false} {
+			s := cryptSpec{V: 4, R: 4, bits: tc.bits, length: tc.length, cfLength: tc.cfLength, rc4CF: rc4CF}
+			t.Run(fmt.Sprintf("%d bits, /Length %d, filter /Length %q, RC4 %v", tc.bits, tc.length, tc.cfLength, rc4CF), func(t *testing.T) {
+				if tc.err == "" {
+					checkDecrypts(t, s)
+				} else if err := openBytes(encryptedPDF(s, "", "", "")); err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("got %v, want %q", err, tc.err)
+				}
+			})
+		}
 	}
 }
 
@@ -375,17 +414,6 @@ func TestEncryptMetadataFalse(t *testing.T) {
 	r := openPDF(t, data)
 	if got, err := io.ReadAll(r.Trailer().Key("Root").Key("Metadata").Reader()); string(got) != "<x:xmpmeta/>" {
 		t.Errorf("metadata = %q, %v; want it in the clear", got, err)
-	}
-}
-
-// TestAESKeyLength verifies that an AESV2 file is read with a 128-bit key
-// whatever the encryption dictionary's /Length says.
-func TestAESKeyLength(t *testing.T) {
-	data := encryptedPDF(cryptSpec{V: 4, R: 4, bits: 128}, "", "Chapter One", "")
-	data = bytes.Replace(data, []byte("/Length 128 /O"), []byte("/Length  40 /O"), 1)
-	r := openPDF(t, data)
-	if o := r.Outline(); len(o.Child) != 1 || o.Child[0].Title != "Chapter One" {
-		t.Errorf("Outline = %q, want one item titled %q", o.Child, "Chapter One")
 	}
 }
 
