@@ -44,7 +44,7 @@ func TestNopEncoder(t *testing.T) {
 }
 
 func TestByteEncoderWinAnsi(t *testing.T) {
-	e := &byteEncoder{&winAnsiEncoding}
+	e := &byteEncoder{table: &winAnsiEncoding}
 	if got := e.Decode("A"); got != "A" {
 		t.Fatalf("Decode(A) = %q, want %q", got, "A")
 	}
@@ -54,7 +54,7 @@ func TestByteEncoderWinAnsi(t *testing.T) {
 }
 
 func TestByteEncoderMacRoman(t *testing.T) {
-	e := &byteEncoder{&macRomanEncoding}
+	e := &byteEncoder{table: &macRomanEncoding}
 	if got := e.Decode("A"); got != "A" {
 		t.Fatalf("Decode(A) = %q, want %q", got, "A")
 	}
@@ -66,13 +66,13 @@ func TestByteEncoderMacRoman(t *testing.T) {
 
 func TestDictEncoder(t *testing.T) {
 	// Differences array: code 65 -> /Alpha (0x0391).
-	e := &byteEncoder{differences(testValue(array{int64(65), name("Alpha")}), &winAnsiEncoding)}
+	e := differences(testValue(array{int64(65), name("Alpha")}), &winAnsiEncoding)
 	if got := e.Decode("A"); got != "\u0391" {
 		t.Fatalf("Decode(A) = %q, want %q", got, "\u0391")
 	}
 
 	// Unknown glyph name falls back to the base encoding.
-	e2 := &byteEncoder{differences(testValue(array{int64(65), name("NotAGlyphName")}), &winAnsiEncoding)}
+	e2 := differences(testValue(array{int64(65), name("NotAGlyphName")}), &winAnsiEncoding)
 	if got := e2.Decode("A"); got != "A" {
 		t.Fatalf("Decode(A) = %q, want %q (fallback)", got, "A")
 	}

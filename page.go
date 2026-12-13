@@ -414,7 +414,7 @@ func (g *glyphBudget) done() {
 
 // noFont is the font of a name the page does not define. Its encoding is set
 // so that Encoder never writes to the shared value.
-var noFont = Font{enc: &byteEncoder{&pdfDocEncoding}}
+var noFont = Font{enc: &byteEncoder{table: &pdfDocEncoding}}
 
 // lookup returns the font named name, or noFont for a name whose entry is
 // null, with false if the page has no entry for it at all. An undefined name
@@ -676,7 +676,7 @@ func (f Font) type0Encoding() TextEncoding {
 	case enc.Kind() == Name && (enc.Name() == "GBK-EUC-H" || enc.Name() == "GBK-EUC-V"):
 		return gbkEncoder{}
 	case toUnicode.Kind() != Stream && (enc.Kind() == Null || enc.Kind() == Name && enc.Name() == "Identity-H"):
-		return &byteEncoder{&pdfDocEncoding}
+		return &byteEncoder{table: &pdfDocEncoding}
 	}
 	return &nopEncoder{}
 }
@@ -685,13 +685,13 @@ func (f Font) type0Encoding() TextEncoding {
 // 9.10.2: its ToUnicode cmap, then its encoding with /Differences over it.
 // Either failing to read leaves the other to decode.
 func (f Font) simpleEncoding() TextEncoding {
-	var table *[256]rune
-	orSkip(func() { table = f.encodingTable() })
-	if table == nil {
-		orSkip(func() { table = f.defaultEncoding(false) })
+	var enc *byteEncoder
+	orSkip(func() { enc = f.encodingTable() })
+	if enc == nil {
+		orSkip(func() { enc = &byteEncoder{table: f.defaultEncoding(false)} })
 	}
-	if table == nil {
-		table = &pdfDocEncoding
+	if enc == nil {
+		enc = &byteEncoder{table: &pdfDocEncoding}
 	}
 	var m *cmap
 	orSkip(func() {
@@ -700,14 +700,14 @@ func (f Font) simpleEncoding() TextEncoding {
 		}
 	})
 	if m == nil {
-		return &byteEncoder{table}
+		return enc
 	}
-	return &simpleEncoder{m, table}
+	return &simpleEncoder{m, enc}
 }
 
 // encodingTable returns a simple font's /Encoding with /Differences applied
 // over it.
-func (f Font) encodingTable() *[256]rune {
+func (f Font) encodingTable() *byteEncoder {
 	enc := f.V.Key("Encoding")
 	base := enc
 	if enc.Kind() == Dict {
@@ -724,9 +724,9 @@ func (f Font) encodingTable() *[256]rune {
 		table = f.defaultEncoding(diffs.Len() > 0)
 	}
 	if diffs.Kind() == Array {
-		table = differences(diffs, table)
+		return differences(diffs, table)
 	}
-	return table
+	return &byteEncoder{table: table}
 }
 
 // orSkip calls read, recovering a panic from malformed input. A runtime
@@ -779,9 +779,11 @@ func (f Font) defaultEncoding(differences bool) *[256]rune {
 
 // differences returns base with a /Differences array applied over it, the
 // first known glyph name given for a code winning.
-func differences(v Value, base *[256]rune) *[256]rune {
+func differences(v Value, base *[256]rune) *byteEncoder {
 	table := *base
+	enc := &byteEncoder{table: &table}
 	var set [256]bool
+	var text []rune
 	n := -1
 	for i := range v.Len() {
 		x := v.Index(i)
@@ -790,14 +792,50 @@ func differences(v Value, base *[256]rune) *[256]rune {
 			n = int(x.Int64())
 		case Name:
 			if n >= 0 && n < len(table) && !set[n] {
-				if r := glyphRune(x.Name()); r != 0 {
-					table[n], set[n] = r, true
+				text = glyphText(text[:0], x.Name())
+				set[n] = len(text) > 0
+				switch {
+				case len(text) == 1:
+					table[n] = text[0]
+				case len(text) > 1:
+					if enc.ligs == nil {
+						enc.ligs = make(map[byte][]rune)
+					}
+					enc.ligs[byte(n)] = slices.Clone(text)
 				}
 			}
 			n++
 		}
 	}
-	return &table
+	return enc
+}
+
+// maxGlyphName is the longest glyph name read for its parts, the limit PDF
+// 32000 annex C puts on a name, so that a ligature's name spells at most 64
+// characters.
+const maxGlyphName = 127
+
+// glyphText appends the text a glyph name stands for to r, as the Adobe
+// Glyph List specification reads it: a listed name's character, or else,
+// with any suffix from the first period dropped ("one.oldstyle"), that of
+// each part between underscores ("T_h"). A part glyphRune cannot read gives
+// nothing.
+func glyphText(r []rune, name string) []rune {
+	if c := nameToRune[name]; c != 0 {
+		return append(r, c)
+	}
+	if len(name) > maxGlyphName {
+		return r
+	}
+	name, _, _ = strings.Cut(name, ".")
+	for name != "" {
+		var part string
+		part, name, _ = strings.Cut(name, "_")
+		if c := glyphRune(part); c != 0 {
+			r = append(r, c)
+		}
+	}
+	return r
 }
 
 // glyphRune returns the character a glyph name stands for, or 0 for a name
@@ -914,6 +952,9 @@ func gbkCodeLen(raw string) int {
 
 type byteEncoder struct {
 	table *[256]rune
+	// ligs holds the text of the codes whose glyph name spells several
+	// characters, which table has no room for; most fonts have none.
+	ligs map[byte][]rune
 }
 
 func (e *byteEncoder) Decode(raw string) (text string) {
@@ -922,16 +963,25 @@ func (e *byteEncoder) Decode(raw string) (text string) {
 
 func (e *byteEncoder) appendRunes(r []rune, raw string, limit int) []rune {
 	for i := 0; i < len(raw) && len(r) < limit; i++ {
-		r = append(r, e.table[raw[i]])
+		r = e.appendCode(r, raw[i])
 	}
 	return r
+}
+
+func (e *byteEncoder) appendCode(r []rune, c byte) []rune {
+	if e.ligs != nil {
+		if text, ok := e.ligs[c]; ok {
+			return append(r, text...)
+		}
+	}
+	return append(r, e.table[c])
 }
 
 // A simpleEncoder decodes a simple font's codes, one byte each: a code its
 // ToUnicode cmap maps takes the cmap's text, any other its encoding's.
 type simpleEncoder struct {
-	cmap  *cmap
-	table *[256]rune
+	cmap *cmap
+	enc  *byteEncoder
 }
 
 func (e *simpleEncoder) Decode(raw string) string {
@@ -945,7 +995,7 @@ func (e *simpleEncoder) appendRunes(r []rune, raw string, limit int) []rune {
 		var ok bool
 		if r, ok = e.cmap.find(r, raw[i:i+1]); !ok {
 			if r, ok = e.cmap.find(r, "\x00"+raw[i:i+1]); !ok {
-				r = append(r, e.table[raw[i]])
+				r = e.enc.appendCode(r, raw[i])
 			}
 		}
 	}

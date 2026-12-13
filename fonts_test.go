@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -247,6 +248,50 @@ func TestUniGlyphNames(t *testing.T) {
 			t.Errorf("glyphRune(%q) = %U, want %U", name, got, want)
 		}
 	}
+}
+
+// TestSuffixedGlyphNames verifies that /Differences reads a glyph name as
+// the Adobe Glyph List specification does, as poppler reads it and pdf.js
+// its suffixes: the suffix after a period names a variant of the same
+// character, and underscores join the characters of a ligature, which then
+// share the code's width.
+func TestSuffixedGlyphNames(t *testing.T) {
+	r := fontPage(t, "BT /F1 10 Tf <e1e2e3e4e5e6> Tj ET", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"+
+		" /FirstChar 225 /LastChar 230 /Widths [500 500 500 500 600 600]"+
+		" /Encoding << /Type /Encoding /Differences [225 /one.oldstyle /zero.os /eacute.sc /c.sc /f_f_i /T_h.alt] >> >>")
+	if got, want := glyphXs(r.Page(1)), `"1"@0.00 "0"@5.00 "é"@10.00 "c"@15.00 "f"@20.00 "f"@22.00 "i"@24.00 "T"@26.00 "h"@29.00`; got != want {
+		t.Errorf("glyphs = %s, want %s", got, want)
+	}
+	long := strings.Repeat("a_", 63) + "a"
+	for name, want := range map[string]string{
+		"uni0041_u0042.swash": "AB",
+		"a_":                  "a",
+		"T_nosuchglyph_h":     "Th",
+		"nosuchglyph":         "",
+		".notdef":             "",
+		long:                  strings.Repeat("a", 64),
+		long + "_a":           "", // longer than a name may be
+	} {
+		if got := string(glyphText(nil, name)); got != want {
+			t.Errorf("glyphText(%q) = %q, want %q", name, got, want)
+		}
+	}
+	// Each character of a ligature counts against the page's glyphs.
+	flood := fontPage(t, "BT /F1 10 Tf ("+strings.Repeat("A", maxPageGlyphs/64+1)+") Tj ET",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /"+long+"] >> >>")
+	mustPanic(t, "glyphs", func() { flood.Page(1).Content() })
+	if _, err := flood.Page(1).GetPlainText(nil); err == nil || !strings.Contains(err.Error(), "glyphs") {
+		t.Errorf("GetPlainText: got %v, want the page glyph cap", err)
+	}
+}
+
+// glyphXs returns each Text of p as its string and X, to 0.01 pt.
+func glyphXs(p Page) string {
+	var b strings.Builder
+	for _, tx := range p.Content().Text {
+		fmt.Fprintf(&b, "%q@%.2f ", tx.S, math.Round(tx.X*100)/100+0)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // TestCIDFontWidths verifies that glyphs of a Type0 font advance by the
