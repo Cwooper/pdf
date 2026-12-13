@@ -1217,7 +1217,7 @@ func (m *cmap) codeLen(raw string) int {
 // it to no usable text.
 func (m *cmap) find(r []rune, code string) ([]rune, bool) {
 	if repl, ok := m.bfchar[code]; ok {
-		return append(r, []rune(utf16Decode(repl))...), true
+		return appendDst(r, repl), true
 	}
 	bfrange := m.findRange(code)
 	if bfrange == nil {
@@ -1228,13 +1228,13 @@ func (m *cmap) find(r []rune, code string) ([]rune, bool) {
 		if bfrange.lo != code { // value isn't at the beginning of the range so scale result
 			s = addOffset(s, beUint(code)-beUint(bfrange.lo))
 		}
-		return append(r, []rune(utf16Decode(s))...), true
+		return appendDst(r, s), true
 	}
 	if bfrange.dst.Kind() == Array {
 		n := code[len(code)-1] - bfrange.lo[len(bfrange.lo)-1]
 		v := bfrange.dst.Index(int(n))
 		if v.Kind() == String && len(v.RawString()) <= maxCmapDst {
-			return append(r, []rune(utf16Decode(v.RawString()))...), true
+			return appendDst(r, v.RawString()), true
 		}
 		if DebugOn {
 			fmt.Printf("array %v\n", bfrange.dst)
@@ -1243,6 +1243,15 @@ func (m *cmap) find(r []rune, code string) ([]rune, bool) {
 		fmt.Printf("unknown dst %v\n", bfrange.dst)
 	}
 	return r, false
+}
+
+// appendDst appends the text of ToUnicode destination dst to r. One of odd
+// length has lost a leading zero byte, which pdf.js puts back.
+func appendDst(r []rune, dst string) []rune {
+	if len(dst)%2 != 0 {
+		dst = "\x00" + dst
+	}
+	return append(r, []rune(utf16Decode(dst))...)
 }
 
 // findRange returns the bfrange holding code, or nil. Where ranges overlap,

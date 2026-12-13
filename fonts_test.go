@@ -402,6 +402,30 @@ func glyphXs(p Page) string {
 	return strings.TrimSpace(b.String())
 }
 
+// TestOddToUnicodeDestination verifies that a ToUnicode destination of odd
+// length reads as if its leading zero byte were there: a Canon driver writes
+// <48> for U+0048.
+func TestOddToUnicodeDestination(t *testing.T) {
+	for _, tc := range []struct{ name, encoding, cmap string }{
+		{"a range, no Encoding", "", "1 beginbfrange <00> <7f> <00> endbfrange"},
+		{"chars and a range, WinAnsiEncoding", " /Encoding /WinAnsiEncoding",
+			"2 beginbfchar <48> <48> <65> <65> endbfchar 1 beginbfrange <66> <7f> <66> endbfrange"},
+		{"an array", "", "1 beginbfrange <48> <48> [<48>] endbfrange 3 beginbfchar <65> <65> <6c> <6c> <6f> <6f> endbfchar"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := fontPage(t, "BT /F1 12 Tf 72 700 Td (Hello) Tj ET", "<< /Type /Font /Subtype /TrueType /BaseFont /Arial"+tc.encoding+" /ToUnicode 6 0 R >>",
+				streamObj("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def /CMapType 2 def "+
+					"1 begincodespacerange <00> <ff> endcodespacerange "+tc.cmap+" endcmap CMapName currentdict /CMap defineresource pop end end"))
+			if got := contentText(r.Page(1)); got != "Hello" {
+				t.Errorf("text = %q, want %q", got, "Hello")
+			}
+		})
+	}
+	if got := string(appendDst(nil, "l\x00l")); got != "ll" {
+		t.Errorf("three bytes read as %q, want %q", got, "ll")
+	}
+}
+
 // TestCIDFontWidths verifies that glyphs of a Type0 font advance by the
 // widths of its descendant font, /W in both its forms and /DW for the rest.
 func TestCIDFontWidths(t *testing.T) {
