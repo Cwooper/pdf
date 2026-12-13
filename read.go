@@ -250,20 +250,6 @@ func (t *xrefTable) put(id uint32, e xref) {
 	t.n++
 }
 
-// truncate drops the entries for object numbers at or past size.
-func (t *xrefTable) truncate(size int64) {
-	if size < int64(len(t.dense)) {
-		t.dense = t.dense[:size]
-	}
-	for id := range t.sparse {
-		if int64(id) >= size {
-			delete(t.sparse, id)
-		}
-	}
-}
-
-// checkObjectNumber reports whether x may be used as a cross-reference table
-// index.
 // section reads up to n bytes of the file from off, never past the size
 // the caller declared: the ReaderAt may hold more, and io.NewSectionReader
 // takes a negative length as unbounded.
@@ -271,6 +257,8 @@ func (r *Reader) section(off, n int64) *io.SectionReader {
 	return io.NewSectionReader(r.f, off, max(0, min(n, r.end-off)))
 }
 
+// checkObjectNumber reports whether x may be used as a cross-reference table
+// index.
 func checkObjectNumber(x int64) error {
 	if x < 0 || x > maxObjectNumber {
 		return fmt.Errorf("object number %d out of range [0, %d]", x, maxObjectNumber)
@@ -795,13 +783,9 @@ func readXrefTable(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer missing /Size entry")
 	}
-	// A negative /Size would panic in truncate.
 	if err := checkObjectNumber(size); err != nil {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer /Size: %w", err)
 	}
-
-	table.truncate(size)
-
 	return table, objptr{}, trailer, nil
 }
 

@@ -200,3 +200,26 @@ func TestEnsureXrefLen(t *testing.T) {
 		t.Fatalf("len/cap = %d/%d, want 5/6", len(table3), cap(table3))
 	}
 }
+
+const helloContent = "BT /F1 12 Tf 72 700 Td (Hello) Tj ET"
+
+// contentFileText returns the Content text of every page of data.
+func contentFileText(t *testing.T, data []byte) string {
+	t.Helper()
+	r := openPDF(t, data)
+	var b strings.Builder
+	for i := range r.NumPage() {
+		b.WriteString(contentText(r.Page(i + 1)))
+	}
+	return b.String()
+}
+
+// TestTrailerSizeTooSmall verifies that a trailer /Size below the file's
+// object numbers, a writer's miscount, drops no entry the table lists, as in
+// pdf.js, poppler, and MuPDF.
+func TestTrailerSizeTooSmall(t *testing.T) {
+	data := bytes.Replace(pagePDF("", streamObj(helloContent)), []byte("/Size 5"), []byte("/Size 1"), 1)
+	if got := contentFileText(t, data); got != "Hello" {
+		t.Errorf("text = %q, want %q", got, "Hello")
+	}
+}
