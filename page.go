@@ -17,6 +17,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
@@ -789,7 +790,7 @@ func differences(v Value, base *[256]rune) *[256]rune {
 			n = int(x.Int64())
 		case Name:
 			if n >= 0 && n < len(table) && !set[n] {
-				if r := nameToRune[x.Name()]; r != 0 {
+				if r := glyphRune(x.Name()); r != 0 {
 					table[n], set[n] = r, true
 				}
 			}
@@ -797,6 +798,40 @@ func differences(v Value, base *[256]rune) *[256]rune {
 		}
 	}
 	return &table
+}
+
+// glyphRune returns the character a glyph name stands for, or 0 for a name
+// that gives none: the Adobe Glyph List's, or the code point a uniXXXX or
+// uXXXX to uXXXXXX name spells, which pdf.js reads only in upper-case
+// hexadecimal and never as a surrogate (getUnicodeForGlyph).
+func glyphRune(name string) rune {
+	if r := nameToRune[name]; r != 0 {
+		return r
+	}
+	var digits string
+	switch {
+	case len(name) == 7 && strings.HasPrefix(name, "uni"):
+		digits = name[3:]
+	case len(name) >= 5 && len(name) <= 7 && name[0] == 'u':
+		digits = name[1:]
+	default:
+		return 0
+	}
+	var r rune
+	for _, c := range []byte(digits) {
+		switch {
+		case c >= '0' && c <= '9':
+			r = r<<4 | rune(c-'0')
+		case c >= 'A' && c <= 'F':
+			r = r<<4 | rune(c-'A'+10)
+		default:
+			return 0
+		}
+	}
+	if !utf8.ValidRune(r) {
+		return 0
+	}
+	return r
 }
 
 // A TextEncoding represents a mapping between

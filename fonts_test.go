@@ -207,6 +207,48 @@ func TestDifferences(t *testing.T) {
 	}
 }
 
+// fontDescriptor flags a fixture's font symbolic, and lets pdf.js, poppler,
+// and MuPDF open it.
+const fontDescriptor = "<< /Type /FontDescriptor /FontName /X /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>"
+
+// simpleFontText returns the text of the codes in hex, shown in font.
+func simpleFontText(t *testing.T, font, hex string) string {
+	t.Helper()
+	return contentText(fontPage(t, "BT /F1 12 Tf 72 700 Td <"+hex+"> Tj ET", font).Page(1))
+}
+
+// TestUniGlyphNames verifies that /Differences reads the uniXXXX and
+// uXXXX to uXXXXXX glyph names of the Adobe Glyph List specification as
+// their code points, in the forms pdf.js reads.
+func TestUniGlyphNames(t *testing.T) {
+	for _, tc := range []struct{ name, descriptor string }{
+		{"nonsymbolic", ""},
+		{"symbolic", " /FontDescriptor " + fontDescriptor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := simpleFontText(t, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica"+tc.descriptor+
+				" /Encoding << /Type /Encoding /Differences [1 /uni0053 /uni0063 /u0061 /uni006E /u1D11E] >> >>", "0102030405")
+			if want := "Scan" + string(rune(0x1D11E)); got != want {
+				t.Errorf("text = %q, want %q", got, want)
+			}
+		})
+	}
+	for name, want := range map[string]rune{
+		"u10FFFF":     0x10FFFF,
+		"universal":   0x2200, // a listed name first
+		"uni006e":     0,      // lower-case digits
+		"uniD800":     0,      // a surrogate
+		"u110000":     0,
+		"u061":        0,
+		"u0000061":    0,
+		"uni00530063": 0,
+	} {
+		if got := glyphRune(name); got != want {
+			t.Errorf("glyphRune(%q) = %U, want %U", name, got, want)
+		}
+	}
+}
+
 // TestCIDFontWidths verifies that glyphs of a Type0 font advance by the
 // widths of its descendant font, /W in both its forms and /DW for the rest.
 func TestCIDFontWidths(t *testing.T) {
