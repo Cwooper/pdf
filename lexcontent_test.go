@@ -524,6 +524,29 @@ func TestQuoteOperator(t *testing.T) {
 	}
 }
 
+// TestPlainTextLineBreak verifies that GetPlainText breaks the line at T*
+// whatever the font makes of code 10: T* shows no code of the font.
+func TestPlainTextLineBreak(t *testing.T) {
+	for _, tc := range []struct {
+		name, font string
+		extra      []string
+	}{
+		{"a simple font naming code 10",
+			"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [10 /Omega] >> >>", nil},
+		{"a Type0 font whose ToUnicode has no code 10",
+			"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding 7 0 R /ToUnicode 6 0 R /DescendantFonts [" + cidFont("Identity", "/DW 500") + "] >>",
+			[]string{streamObj("1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <0041> endbfchar"),
+				cmapObj("1 begincodespacerange <00> <ff> endcodespacerange 1 begincidrange <00> <ff> 0 endcidrange")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := fontPage(t, "BT /F1 12 Tf 14 TL 72 700 Td <41> Tj T* <41> Tj ET", tc.font, tc.extra...).Page(1).GetPlainText(nil)
+			if want := "\nA\nA"; err != nil || got != want {
+				t.Errorf("text = %q, %v; want %q", got, err, want)
+			}
+		})
+	}
+}
+
 // TestMissingOperands verifies that TJ and Tm with too few operands are
 // reported as malformed content rather than indexing past their operands.
 func TestMissingOperands(t *testing.T) {
