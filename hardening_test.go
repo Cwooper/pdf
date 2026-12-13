@@ -60,6 +60,26 @@ func TestXrefTableDenseGrowthKeepsSparse(t *testing.T) {
 	}
 }
 
+// TestXrefDenseGrowthDoubles verifies that entries each numbered just under
+// the dense slice's limit, which rises by two with every entry, do not copy
+// the slice whole for each.
+func TestXrefDenseGrowthDoubles(t *testing.T) {
+	const n = 2000
+	// Each type 1 row stores an object, and the type 3 row after it, of an
+	// unknown type, stores none.
+	comp := deflate(bytes.Repeat([]byte{1, 9, 3, 0}, n))
+	data := xrefStreamPDF(fmt.Sprintf("/Size %d /W [1 1 0] /Index [%d %d] /Filter /FlateDecode", maxXrefPrealloc-1, maxXrefPrealloc-1, 2*n), string(comp))
+	var r *Reader
+	if got := allocated(func() { r = openPDF(t, data) }); got > 32<<20 {
+		t.Errorf("opening a %d-byte file allocated %d MB", len(data), got>>20)
+	}
+	for i := range uint32(n) {
+		if id := maxXrefPrealloc - 1 + 2*i; r.xref.get(id).offset != 9 {
+			t.Fatalf("object %d not stored", id)
+		}
+	}
+}
+
 // TestResolveWithoutXref verifies that a Reader that never loaded a
 // cross-reference table treats every reference as unresolvable.
 func TestResolveWithoutXref(t *testing.T) {

@@ -194,10 +194,10 @@ func TestEnsureXrefLen(t *testing.T) {
 	if len(table2) != len(table) || table2[3].ptr.id != 3 {
 		t.Fatal("ensureXrefLen mutated an already-sufficient table")
 	}
-	// Doubling would pass the limit, so growth stops at it.
+	// Doubling would pass the limit, so the table is left as it is.
 	table3 := ensureXrefLen(make([]xref, 4), 4, 6)
-	if len(table3) != 5 || cap(table3) != 6 {
-		t.Fatalf("len/cap = %d/%d, want 5/6", len(table3), cap(table3))
+	if len(table3) != 4 || cap(table3) != 4 {
+		t.Fatalf("len/cap = %d/%d, want 4/4", len(table3), cap(table3))
 	}
 }
 

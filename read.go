@@ -733,8 +733,10 @@ func decodeInt(b []byte) int {
 	return x
 }
 
-// ensureXrefLen grows table, if needed, so that table[x] is a valid element.
-// Capacity doubles but never past limit.
+// ensureXrefLen grows table, if needed, so that table[x] is a valid element,
+// or leaves it if that would take its capacity past limit. Capacity at least
+// doubles, so that numbers stored just under a limit that rises with every
+// entry do not copy the whole table each time.
 func ensureXrefLen(table []xref, x, limit int) []xref {
 	if x < len(table) {
 		return table
@@ -742,7 +744,11 @@ func ensureXrefLen(table []xref, x, limit int) []xref {
 	if x < cap(table) {
 		return table[:x+1]
 	}
-	t := make([]xref, x+1, max(min(2*cap(table), limit), x+1))
+	c := max(2*cap(table), x+1)
+	if c > limit {
+		return table
+	}
+	t := make([]xref, x+1, c)
 	copy(t, table)
 	return t
 }
