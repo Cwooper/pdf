@@ -43,6 +43,22 @@ func TestPredictorDefaultColumns(t *testing.T) {
 	}
 }
 
+// TestPredictorNone verifies that /Predictor 1, the default, which means no
+// predictor (PDF 32000 table 8), reads the data as it is whatever /Columns
+// says; AutoCAD's plot driver writes it out.
+func TestPredictorNone(t *testing.T) {
+	z := deflate([]byte("BT (Hello) Tj ET"))
+	for _, parms := range []string{"<< /Predictor 1 >>", "<< /Predictor 1 /Columns 0 >>", "<< /Predictor 0 >>"} {
+		got, err := plainText(t, streamPage("/Filter /FlateDecode /DecodeParms "+parms, z))
+		if err != nil || !strings.Contains(got, "Hello") {
+			t.Errorf("%s: GetPlainText = %q, %v; want %q", parms, got, err, "Hello")
+		}
+	}
+	if _, err := plainText(t, streamPage("/Filter /FlateDecode /DecodeParms << /Predictor 3 >>", z)); err == nil {
+		t.Error("/Predictor 3: got no error")
+	}
+}
+
 // TestFlateIgnoresAdler32 verifies that complete deflate data reads although
 // the Adler-32 trailer after it is wrong or missing, as other readers allow.
 func TestFlateIgnoresAdler32(t *testing.T) {

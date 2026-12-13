@@ -1537,8 +1537,10 @@ func (r *Reader) applyFilter(rd io.Reader, name string, param Value) io.Reader {
 			panic(zlib.ErrHeader)
 		}
 		zr := flate.NewReader(rd)
+		// Predictor 1, the default, means none (PDF 32000 table 8); pdf.js
+		// takes any value up to 1 so, and reads no /Columns for it.
 		pred := param.Key("Predictor")
-		if pred.Kind() == Null {
+		if pred.Kind() == Null || pred.Kind() == Integer && pred.Int64() <= 1 {
 			return zr
 		}
 		// The inflate beneath a predictor is a stage of its own.
