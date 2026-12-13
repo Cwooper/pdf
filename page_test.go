@@ -66,15 +66,16 @@ func TestByteEncoderMacRoman(t *testing.T) {
 
 func TestDictEncoder(t *testing.T) {
 	// Differences array: code 65 -> /Alpha (0x0391).
-	e := differences(testValue(array{int64(65), name("Alpha")}), &winAnsiEncoding)
+	e := differences(testValue(array{int64(65), name("Alpha")}), &winAnsiEncoding, true)
 	if got := e.Decode("A"); got != "\u0391" {
 		t.Fatalf("Decode(A) = %q, want %q", got, "\u0391")
 	}
 
-	// Unknown glyph name falls back to the base encoding.
-	e2 := differences(testValue(array{int64(65), name("NotAGlyphName")}), &winAnsiEncoding)
-	if got := e2.Decode("A"); got != "A" {
-		t.Fatalf("Decode(A) = %q, want %q (fallback)", got, "A")
+	// An unknown glyph name decodes as its code, not as the base encoding's
+	// euro.
+	e2 := differences(testValue(array{int64(128), name("NotAGlyphName")}), &winAnsiEncoding, true)
+	if got := e2.Decode("\x80"); got != "\u0080" {
+		t.Fatalf("Decode(0x80) = %q, want %q", got, "\u0080")
 	}
 }
 

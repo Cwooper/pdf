@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -715,16 +716,17 @@ func (f Font) encodingTable() *byteEncoder {
 	}
 	diffs := enc.Key("Differences")
 	var table *[256]rune
+	named := true
 	switch base.Name() {
 	case "WinAnsiEncoding":
 		table = &winAnsiEncoding
 	case "MacRomanEncoding":
 		table = &macRomanEncoding
 	default:
-		table = f.defaultEncoding(diffs.Len() > 0)
+		table, named = f.defaultEncoding(diffs.Len() > 0), false
 	}
 	if diffs.Kind() == Array {
-		return differences(diffs, table)
+		return differences(diffs, table, named)
 	}
 	return &byteEncoder{table: table}
 }
@@ -777,12 +779,24 @@ func (f Font) defaultEncoding(differences bool) *[256]rune {
 	return &standardEncoding
 }
 
-// differences returns base with a /Differences array applied over it, the
-// first known glyph name given for a code winning.
-func differences(v Value, base *[256]rune) *byteEncoder {
+// differences returns base with a /Differences array applied over it. The
+// first name given for a code that glyphText reads wins. A code given only
+// names it cannot read decodes as pdf.js decodes it (evaluator.js:3336-3402
+// and fonts.js:3823), by the first of them: a name that only numbers its
+// glyph gives that number as a character, or where the number is the code's
+// own and the base encoding is a named one, leaves the base's character;
+// any other name gives the code itself, as a font numbering its glyphs by
+// character (TeX's a225) means it.
+func differences(v Value, base *[256]rune, named bool) *byteEncoder {
 	table := *base
 	enc := &byteEncoder{table: &table}
-	var set [256]bool
+	const (
+		unnamed = iota
+		unread
+		read
+	)
+	var state [256]uint8
+	var names [256]string // the first name of each unread code
 	var text []rune
 	n := -1
 	for i := range v.Len() {
@@ -791,23 +805,81 @@ func differences(v Value, base *[256]rune) *byteEncoder {
 		case Integer:
 			n = int(x.Int64())
 		case Name:
-			if n >= 0 && n < len(table) && !set[n] {
-				text = glyphText(text[:0], x.Name())
-				set[n] = len(text) > 0
+			if n >= 0 && n < len(table) && state[n] != read {
+				name := x.Name()
+				text = glyphText(text[:0], name)
 				switch {
 				case len(text) == 1:
-					table[n] = text[0]
+					table[n], state[n] = text[0], read
 				case len(text) > 1:
 					if enc.ligs == nil {
 						enc.ligs = make(map[byte][]rune)
 					}
-					enc.ligs[byte(n)] = slices.Clone(text)
+					enc.ligs[byte(n)], state[n] = slices.Clone(text), read
+				// pdf.js leaves the base's character under .notdef, which
+				// is often a space.
+				case state[n] == unnamed && name != ".notdef":
+					names[n], state[n] = name, unread
 				}
 			}
 			n++
 		}
 	}
+	hexC := false
+	for n, name := range names {
+		hexC = hexC || state[n] == unread && isHexCName(name)
+	}
+	for n, name := range names {
+		if state[n] != unread {
+			continue
+		}
+		code := n
+		if num, ok := glyphNumber(name, hexC); ok {
+			if num == n && named && base[n] != noRune {
+				continue
+			}
+			code = num
+		}
+		table[n] = rune(code)
+	}
 	return enc
+}
+
+// glyphNumber returns the number a glyph name gives in place of a name, in
+// the forms pdf.js reads, with or without a suffix: Gxx and g00xx in
+// hexadecimal, and C or c before two or three digits, in decimal unless
+// hexC. Zero and a surrogate are no character, so no number.
+func glyphNumber(name string, hexC bool) (int, bool) {
+	name, _, _ = strings.Cut(name, ".")
+	base := 16
+	switch {
+	case len(name) == 3 && name[0] == 'G', len(name) == 5 && name[0] == 'g':
+	case isCName(name):
+		if !hexC {
+			base = 10
+		}
+	default:
+		return 0, false
+	}
+	n, err := strconv.ParseUint(name[1:], base, 16)
+	return int(n), err == nil && n > 0 && utf8.ValidRune(rune(n))
+}
+
+func isCName(name string) bool {
+	return (len(name) == 3 || len(name) == 4) && (name[0] == 'C' || name[0] == 'c')
+}
+
+// isHexCName reports whether name is a C name whose digits are hexadecimal
+// and not decimal. One such name makes every C name of its font hexadecimal,
+// as pdf.js reads them again once it meets one.
+func isHexCName(name string) bool {
+	name, _, _ = strings.Cut(name, ".")
+	if !isCName(name) {
+		return false
+	}
+	_, dec := strconv.ParseUint(name[1:], 10, 16)
+	_, hex := strconv.ParseUint(name[1:], 16, 16)
+	return dec != nil && hex == nil
 }
 
 // maxGlyphName is the longest glyph name read for its parts, the limit PDF

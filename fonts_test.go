@@ -285,6 +285,47 @@ func TestSuffixedGlyphNames(t *testing.T) {
 	}
 }
 
+// TestUnreadGlyphNames verifies differences' reading of names that name no
+// character.
+func TestUnreadGlyphNames(t *testing.T) {
+	const toUnicode = "1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <48> <0048> endbfchar"
+	type3 := func(entries string) string {
+		return "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << >> " + entries + " >>"
+	}
+	helvetica := func(encoding string) string {
+		return "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding " + encoding + " >> >>"
+	}
+	for _, tc := range []struct {
+		name, font, hex, want string
+		extra                 []string
+	}{
+		// pdfTeX names the glyphs of a bitmap font by their codes, which T1
+		// encoding places as Latin-1 does for these letters.
+		{"a Type3 font's code names", type3("/Encoding << /Differences [72 /a72 225 /a225 232 /a232] >>"), "56e1636c617620 48e8", "Václav Hè", nil},
+		{"over a named encoding", type3("/Encoding << /BaseEncoding /MacRomanEncoding /Differences [225 /a225] >>"), "e1e9", "áÈ", nil},
+		{"no Differences", type3("/Encoding << /Type /Encoding >>"), "e1e9", "ÆØ", nil},
+		{"under a ToUnicode without the code", type3("/Encoding << /Differences [225 /a225] >> /ToUnicode 6 0 R"), "48e1", "Há", []string{streamObj(toUnicode)}},
+		{"a number that is the code, named encoding", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /c128 150 /c150 /C151.alt]"), "809697", "\u20ac\u2013\u2014", nil},
+		{"where the named encoding has no character", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [129 /c129]"), "81", "\u0081", nil},
+		{"a number that is the code, no named encoding", helvetica("/Differences [225 /c225]"), "e1", "á", nil},
+		{"a number that is not the code", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [200 /c65 /G42 /g0043 /C068.alt]"), "c8c9cacb", "ABCD", nil},
+		{"hexadecimal C names", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /c80 200 /c41 /c4A]"), "80c8c9", "\u20acAJ", nil},
+		{"no number", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /c0 /G0 /cxyz /c1280 /g80 /gD800]"), "808182838485", "\u0080\u0081\u0082\u0083\u0084\u0085", nil},
+		{".notdef", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /.notdef]"), "80", "\u20ac", nil},
+		{"a later name that names a character", helvetica("/Differences [65 /a65 65 /Beta 66 /Beta 66 /a66]"), "4142", "ΒΒ", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fontPage(t, "BT /F1 12 Tf 72 700 Td <"+tc.hex+"> Tj ET", tc.font, tc.extra...).Page(1)
+			if got := contentText(p); got != tc.want {
+				t.Errorf("Content text = %q, want %q", got, tc.want)
+			}
+			if got, err := p.GetPlainText(nil); err != nil || got != "\n"+tc.want {
+				t.Errorf("GetPlainText = %q, %v; want %q", got, err, "\n"+tc.want)
+			}
+		})
+	}
+}
+
 // glyphXs returns each Text of p as its string and X, to 0.01 pt.
 func glyphXs(p Page) string {
 	var b strings.Builder
