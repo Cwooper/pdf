@@ -1709,8 +1709,10 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 	lookup := (&pageFonts{page: p}).lookup
 	if fonts != nil {
 		lookup = func(name string) (*Font, bool) {
-			f, ok := fonts[name]
-			return f, ok
+			if f := fonts[name]; f != nil {
+				return f, true
+			}
+			return &noFont, false
 		}
 	}
 
@@ -1744,11 +1746,8 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 		case "T*": // move to start of next line
 			showText("\n")
 		case "Tf": // set text font and size
-			if font, ok := lookup(args[0].Name()); ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
+			font, _ := lookup(args[0].Name())
+			enc = font.Encoder()
 		case "\"": // set spacing, move to next line, and show text
 			args = args[2:]
 			fallthrough
@@ -1906,12 +1905,8 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 		case "Q":
 			saved.restore(&enc)
 		case "Tf": // set text font and size
-
-			if font, ok := fonts.lookup(args[0].Name()); ok {
-				enc = font.Encoder()
-			} else {
-				enc = &nopEncoder{}
-			}
+			font, _ := fonts.lookup(args[0].Name())
+			enc = font.Encoder()
 		case "\"": // set spacing, move to next line, and show text
 			args = args[2:]
 			fallthrough

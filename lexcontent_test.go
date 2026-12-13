@@ -570,6 +570,20 @@ func textAPIs(p Page) (texts [4]string, err error) {
 	return texts, cmp.Or(err, rerr, cerr)
 }
 
+// TestUndefinedFontDecodesAlike verifies that every text API decodes a font
+// name the page does not define through PDFDocEncoding.
+func TestUndefinedFontDecodesAlike(t *testing.T) {
+	p := pageWithContent("BT /F1 12 Tf <80e9> Tj ET")
+	const want = "\u2022é"
+	texts, err := textAPIs(p)
+	if err != nil || texts != [4]string{want, want, want, want} {
+		t.Errorf("Content, GetPlainText, GetTextByRow, GetTextByColumn = %q, %v; want %q from each", texts, err, want)
+	}
+	if got, err := p.GetPlainText(map[string]*Font{}); err != nil || got != "\n"+want {
+		t.Errorf("GetPlainText with a caller's fonts = %q, %v; want %q", got, err, "\n"+want)
+	}
+}
+
 // TestMissingOperands verifies that every text API skips TJ and Tm short of
 // operands and reads on, rather than indexing past their operands.
 func TestMissingOperands(t *testing.T) {
