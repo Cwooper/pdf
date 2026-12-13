@@ -1561,6 +1561,70 @@ func popArgs(stk *Stack) []Value {
 	return args
 }
 
+// opArity holds the operands each content stream operator takes, as pdf.js's
+// opMap has them (evaluator.js:4704-4832), -1 meaning any number. ID takes
+// the inline image's dictionary, which pdf.js reads with the image as EI's.
+var opArity = map[string]int{
+	"w": 1, "J": 1, "j": 1, "M": 1, "d": 2, "ri": 1, "i": 1, "gs": 1, "q": 0, "Q": 0, "cm": 6,
+	"m": 2, "l": 2, "c": 6, "v": 4, "y": 4, "h": 0, "re": 4,
+	"S": 0, "s": 0, "f": 0, "F": 0, "f*": 0, "B": 0, "B*": 0, "b": 0, "b*": 0, "n": 0, "W": 0, "W*": 0,
+	"BT": 0, "ET": 0, "Tc": 1, "Tw": 1, "Tz": 1, "TL": 1, "Tf": 2, "Tr": 1, "Ts": 1,
+	"Td": 2, "TD": 2, "Tm": 6, "T*": 0, "Tj": 1, "TJ": 1, "'": 1, `"`: 3, "d0": 2, "d1": 6,
+	"CS": 1, "cs": 1, "SC": -1, "SCN": -1, "sc": -1, "scn": -1, "G": 1, "g": 1, "RG": 3, "rg": 3, "K": 4, "k": 4,
+	"sh": 1, "BI": 0, "ID": -1, "EI": 0, "Do": 1, "MP": 1, "DP": 2, "BMC": 1, "BDC": 2, "EMC": 0, "BX": 0, "EX": 0,
+}
+
+// maxSpareOperands bounds the operands kept for a later operator: none takes
+// more than six.
+const maxSpareOperands = 6
+
+// spareOperands holds the operands a content stream's operators were given
+// past what they take, for a later one that comes up short.
+type spareOperands []Value
+
+// operands pops the stack and returns the operands op takes, or false if it
+// is short of them. As pdf.js does (evaluator.js:4873-4936), an operator
+// given too many takes the last and leaves the rest spare, as in "/F2 /GS2
+// gs 5.711 Tf", and one given too few takes back the latest spares, or is
+// skipped if there are not enough. A word that is no operator drops its
+// operands, where pdf.js keeps them for the next operator.
+func (s *spareOperands) operands(stk *Stack, op string) ([]Value, bool) {
+	args := popArgs(stk)
+	n, known := opArity[op]
+	switch {
+	case !known:
+		return nil, true
+	case n < 0:
+	case len(args) > n:
+		s.keep(args[:len(args)-n])
+		args = args[len(args)-n:]
+	case len(args) < n:
+		need := n - len(args)
+		if need > len(*s) {
+			*s = (*s)[:0]
+			return nil, false
+		}
+		args = append((*s)[len(*s)-need:len(*s):len(*s)], args...)
+		*s = (*s)[:len(*s)-need]
+	}
+	return args, true
+}
+
+// keep adds vs to the spares, the oldest dropped past maxSpareOperands. An
+// array or dict is dropped, since its entries, up to maxOperands, would no
+// longer count against that cap.
+func (s *spareOperands) keep(vs []Value) {
+	for _, v := range vs {
+		if k := v.Kind(); k == Array || k == Dict {
+			continue
+		}
+		if len(*s) == maxSpareOperands {
+			*s = append((*s)[:0], (*s)[1:]...)
+		}
+		*s = append(*s, v)
+	}
+}
+
 // recoverTo recovers from a panic raised while parsing PDF content and stores
 // it in err, after calling reset to discard any partially built result. It is
 // meant to be deferred by methods that use panic-based parse error handling.
@@ -1661,8 +1725,12 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 		textBuilder.WriteString(decodeText(enc, s, &glyphs))
 	}
 
+	var spare spareOperands
 	interpret(strm, p.contentLimit(), func(stk *Stack, op string) {
-		args := popArgs(stk)
+		args, ok := spare.operands(stk, op)
+		if !ok {
+			return
+		}
 
 		switch op {
 		default:
@@ -1678,34 +1746,19 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 		case "T*": // move to start of next line
 			showText("\n")
 		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
 			if font, ok := lookup(args[0].Name()); ok {
 				enc = font.Encoder()
 			} else {
 				enc = &nopEncoder{}
 			}
 		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
 			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
 			fallthrough
 		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
 			showEncodedText(args[0].RawString())
 		case "TJ": // show text, allowing individual glyph positioning
-			if len(args) != 1 {
-				panic("bad TJ operator")
-			}
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
@@ -1835,8 +1888,12 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 		}
 		emit(currentX, currentY, s)
 	}
+	var spare spareOperands
 	interpret(strm, p.contentLimit(), func(stk *Stack, op string) {
-		args := popArgs(stk)
+		args, ok := spare.operands(stk, op)
+		if !ok {
+			return
+		}
 
 		// if DebugOn {
 		// 	fmt.Println(op, "->", args)
@@ -1851,9 +1908,6 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 		case "Q":
 			saved.restore(&enc)
 		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
 
 			if font, ok := fonts.lookup(args[0].Name()); ok {
 				enc = font.Encoder()
@@ -1861,26 +1915,14 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 				enc = &nopEncoder{}
 			}
 		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
 			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
 			fallthrough
 		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
 
 			show(args[0].RawString())
 		case "TJ": // show text, allowing individual glyph positioning
-			if len(args) != 1 {
-				panic("bad TJ operator")
-			}
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
@@ -1891,9 +1933,6 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 		case "Td":
 			show("")
 		case "Tm":
-			if len(args) != 6 {
-				panic("bad Tm")
-			}
 			currentX = args[4].Float64()
 			currentY = args[5].Float64()
 		}
@@ -1968,8 +2007,12 @@ func (p Page) Content() Content {
 
 	var rect []Rect
 	var gstack []gstate
+	var spare spareOperands
 	interpret(strm, p.contentLimit(), func(stk *Stack, op string) {
-		args := popArgs(stk)
+		args, ok := spare.operands(stk, op)
+		if !ok {
+			return
+		}
 		switch op {
 		default:
 			// if DebugOn {
@@ -1978,9 +2021,6 @@ func (p Page) Content() Content {
 			return
 
 		case "cm": // update g.CTM
-			if len(args) != 6 {
-				panic("bad g.Tm")
-			}
 			var m matrix
 			for i := 0; i < 6; i++ {
 				m[i/2][i%2] = args[i].Float64()
@@ -2006,9 +2046,6 @@ func (p Page) Content() Content {
 		case "scn": // set color non-stroking
 
 		case "re": // append rectangle to path
-			if len(args) != 4 {
-				panic("bad re")
-			}
 			x, y, w, h := args[0].Float64(), args[1].Float64(), args[2].Float64(), args[3].Float64()
 			glyphs.spend(1)
 			rect = append(rect, Rect{Point{x, y}, Point{x + w, y + h}})
@@ -2040,21 +2077,12 @@ func (p Page) Content() Content {
 			g.Tm = g.Tlm
 
 		case "Tc": // set character spacing
-			if len(args) != 1 {
-				panic("bad g.Tc")
-			}
 			g.Tc = args[0].Float64()
 
 		case "TD": // move text position and set leading
-			if len(args) != 2 {
-				panic("bad Td")
-			}
 			g.Tl = -args[1].Float64()
 			fallthrough
 		case "Td": // move text position
-			if len(args) != 2 {
-				panic("bad Td")
-			}
 			tx := args[0].Float64()
 			ty := args[1].Float64()
 			x := matrix{{1, 0, 0}, {0, 1, 0}, {tx, ty, 1}}
@@ -2062,9 +2090,6 @@ func (p Page) Content() Content {
 			g.Tm = g.Tlm
 
 		case "Tf": // set text font and size
-			if len(args) != 2 {
-				panic("bad TL")
-			}
 			f := args[0].Name()
 			font, _ := fonts.lookup(f)
 			g.enc = font.Encoder()
@@ -2078,31 +2103,19 @@ func (p Page) Content() Content {
 			g.Tfs = args[1].Float64()
 
 		case "\"": // set spacing, move to next line, and show text
-			if len(args) != 3 {
-				panic("bad \" operator")
-			}
 			g.Tw = args[0].Float64()
 			g.Tc = args[1].Float64()
 			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
-			if len(args) != 1 {
-				panic("bad ' operator")
-			}
 			x := matrix{{1, 0, 0}, {0, 1, 0}, {0, -g.Tl, 1}}
 			g.Tlm = x.mul(g.Tlm)
 			g.Tm = g.Tlm
 			fallthrough
 		case "Tj": // show text
-			if len(args) != 1 {
-				panic("bad Tj operator")
-			}
 			showText(args[0].RawString())
 
 		case "TJ": // show text, allowing individual glyph positioning
-			if len(args) != 1 {
-				panic("bad TJ operator")
-			}
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
 				x := v.Index(i)
@@ -2116,15 +2129,9 @@ func (p Page) Content() Content {
 			glyph('\n', 0)
 
 		case "TL": // set text leading
-			if len(args) != 1 {
-				panic("bad TL")
-			}
 			g.Tl = args[0].Float64()
 
 		case "Tm": // set text matrix and line matrix
-			if len(args) != 6 {
-				panic("bad g.Tm")
-			}
 			var m matrix
 			for i := 0; i < 6; i++ {
 				m[i/2][i%2] = args[i].Float64()
@@ -2134,27 +2141,15 @@ func (p Page) Content() Content {
 			g.Tlm = m
 
 		case "Tr": // set text rendering mode
-			if len(args) != 1 {
-				panic("bad Tr")
-			}
 			g.Tmode = int(args[0].Int64())
 
 		case "Ts": // set text rise
-			if len(args) != 1 {
-				panic("bad Ts")
-			}
 			g.Trise = args[0].Float64()
 
 		case "Tw": // set word spacing
-			if len(args) != 1 {
-				panic("bad g.Tw")
-			}
 			g.Tw = args[0].Float64()
 
 		case "Tz": // set horizontal text scaling
-			if len(args) != 1 {
-				panic("bad Tz")
-			}
 			g.Th = args[0].Float64() / 100
 		}
 	})

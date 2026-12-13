@@ -2,10 +2,12 @@ package pdf
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -547,24 +549,105 @@ func TestPlainTextLineBreak(t *testing.T) {
 	}
 }
 
-// TestMissingOperands verifies that TJ and Tm with too few operands are
-// reported as malformed content rather than indexing past their operands.
+// textAPIs returns the text each text API reads of p, the Content first,
+// and the first error any reports. GetPlainText's line breaks are dropped.
+func textAPIs(p Page) (texts [4]string, err error) {
+	texts[0] = contentText(p)
+	plain, err := p.GetPlainText(nil)
+	texts[1] = strings.ReplaceAll(plain, "\n", "")
+	rows, rerr := p.GetTextByRow()
+	for _, row := range rows {
+		for _, tx := range row.Content {
+			texts[2] += tx.S
+		}
+	}
+	cols, cerr := p.GetTextByColumn()
+	for _, col := range cols {
+		for _, tx := range col.Content {
+			texts[3] += tx.S
+		}
+	}
+	return texts, cmp.Or(err, rerr, cerr)
+}
+
+// TestMissingOperands verifies that every text API skips TJ and Tm short of
+// operands and reads on, rather than indexing past their operands.
 func TestMissingOperands(t *testing.T) {
-	for _, content := range []string{"BT TJ ET", "BT 1 Tm (a) Tj ET", "Tm"} {
+	for content, want := range map[string]string{"BT TJ ET": "", "BT 1 Tm (a) Tj ET": "a", "Tm": ""} {
 		t.Run(content, func(t *testing.T) {
-			p := pageWithContent(content)
-			noRuntimePanic(t, func() { p.Content() })
-			_, err := p.GetPlainText(nil)
-			if err != nil && strings.Contains(err.Error(), "runtime error") {
-				t.Errorf("GetPlainText: %v", err)
-			}
-			if _, err := p.GetTextByRow(); err == nil || strings.Contains(err.Error(), "runtime error") {
-				t.Errorf("GetTextByRow: got %v, want a malformed content error", err)
-			}
-			if _, err := p.GetTextByColumn(); err == nil || strings.Contains(err.Error(), "runtime error") {
-				t.Errorf("GetTextByColumn: got %v, want a malformed content error", err)
+			var texts [4]string
+			var err error
+			noRuntimePanic(t, func() { texts, err = textAPIs(pageWithContent(content)) })
+			if err != nil || texts != [4]string{want, want, want, want} {
+				t.Errorf("Content, GetPlainText, GetTextByRow, GetTextByColumn = %q, %v; want %q from each", texts, err, want)
 			}
 		})
+	}
+}
+
+// TestWrongOperandCount verifies that every text API skips an operator short
+// of operands and gives one with more its last, as pdf.js and MuPDF do.
+func TestWrongOperandCount(t *testing.T) {
+	for _, content := range []string{
+		"BT /F1 12 Tf 72 700 Td (a) Tj 5 Tf (b) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (a) Tj undefined 5 Tf (b) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (a) Tj 0 Td (b) Tj ET",
+		"BT /F1 12 Tf 72 700 Td (a) Tj 1 2 (b) Tj ET",
+	} {
+		t.Run(content, func(t *testing.T) {
+			if texts, err := textAPIs(pageWithContent(content)); err != nil || texts != [4]string{"ab", "ab", "ab", "ab"} {
+				t.Errorf("Content, GetPlainText, GetTextByRow, GetTextByColumn = %q, %v; want %q from each", texts, err, "ab")
+			}
+		})
+	}
+}
+
+// TestOperandsClearedAtEveryKeyword verifies that the stack is cleared at an
+// operator the text methods ignore and at a keyword that is no operator, so
+// that a page holding more than maxOperands operands in all still reads.
+func TestOperandsClearedAtEveryKeyword(t *testing.T) {
+	for _, op := range []string{"m", "undefined"} {
+		t.Run(op, func(t *testing.T) {
+			content := strings.Repeat("1 2 "+op+" ", maxOperands/2+1) + "BT (a) Tj ET"
+			if texts, err := textAPIs(pageWithContent(content)); err != nil || texts != [4]string{"a", "a", "a", "a"} {
+				t.Errorf("Content, GetPlainText, GetTextByRow, GetTextByColumn = %q, %v; want %q from each", texts, err, "a")
+			}
+		})
+	}
+}
+
+// TestSpareOperands verifies that every text API gives an operator short of
+// operands those an earlier operator was given past its own, as pdf.js does,
+// and that at most maxSpareOperands of them are kept, arrays and dicts none.
+func TestSpareOperands(t *testing.T) {
+	data := pagePDF("/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>",
+		flateObj("BT /F1 12 Tf 72 700 Td (x) Tj /F2 /GS2 gs 5.711 Tf (x) Tj ET"),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [120 /Alpha] >> >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	const want = "\u0391x"
+	if texts, err := textAPIs(openPDF(t, data).Page(1)); err != nil || texts != [4]string{want, want, want, want} {
+		t.Errorf("Content, GetPlainText, GetTextByRow, GetTextByColumn = %q, %v; want %q from each", texts, err, want)
+	}
+
+	var spare spareOperands
+	var stk Stack
+	call := func(op string, operands ...object) ([]Value, bool) {
+		for _, x := range operands {
+			stk.Push(Value{data: x})
+		}
+		return spare.operands(&stk, op)
+	}
+	call("gs", array{int64(0)}, int64(1), int64(2), int64(3), int64(4), dict{}, int64(5), int64(6), int64(7), name("GS"))
+	args, ok := call("cm")
+	var got []int64
+	for _, a := range args {
+		got = append(got, a.Int64())
+	}
+	if !ok || !slices.Equal(got, []int64{2, 3, 4, 5, 6, 7}) {
+		t.Errorf("cm after a gs given 9 too many takes %v, %v; want the latest 6 numbers", got, ok)
+	}
+	if _, ok := call("g"); ok || len(spare) != 0 {
+		t.Errorf("g with no operand or spare: ok = %v, %d spare; want it skipped", ok, len(spare))
 	}
 }
 
