@@ -198,12 +198,12 @@ func TestDifferences(t *testing.T) {
 	diff := array{
 		name("Alpha"), // before any code
 		int64(65), name("Beta"), name("NotAGlyphName"), name("Gamma"),
-		int64(66), name("Delta"), // the first known name for a code wins
-		int64(66), name("Alpha"),
+		int64(66), name("Delta"),
+		int64(66), name("Alpha"), // the last name for a code wins
 		int64(300), name("Alpha"), int64(-1), name("Alpha"),
 	}
 	enc := (&Font{V: testValue(dict{name("Encoding"): dict{name("Differences"): diff}})}).Encoder()
-	if got, want := enc.Decode("\x00ABCD"), "\x00\u0392\u2206\u0393D"; got != want {
+	if got, want := enc.Decode("\x00ABCD"), "\x00\u0392\u0391\u0393D"; got != want {
 		t.Errorf("Decode = %q, want %q", got, want)
 	}
 }
@@ -312,7 +312,7 @@ func TestUnreadGlyphNames(t *testing.T) {
 		{"hexadecimal C names", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /c80 200 /c41 /c4A]"), "80c8c9", "\u20acAJ", nil},
 		{"no number", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /c0 /G0 /cxyz /c1280 /g80 /gD800]"), "808182838485", "\u0080\u0081\u0082\u0083\u0084\u0085", nil},
 		{".notdef", helvetica("/BaseEncoding /WinAnsiEncoding /Differences [128 /.notdef]"), "80", "\u20ac", nil},
-		{"a later name that names a character", helvetica("/Differences [65 /a65 65 /Beta 66 /Beta 66 /a66]"), "4142", "ΒΒ", nil},
+		{"the last name for a code, read or not", helvetica("/Differences [65 /a65 65 /Beta 66 /Beta 66 /a66 164 /a164 164 /.notdef]"), "4142a4", "\u0392B\u2044", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := fontPage(t, "BT /F1 12 Tf 72 700 Td <"+tc.hex+"> Tj ET", tc.font, tc.extra...).Page(1)

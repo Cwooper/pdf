@@ -855,25 +855,19 @@ func (f Font) defaultEncoding(differences bool) *[256]rune {
 	return &standardEncoding
 }
 
-// differences returns base with a /Differences array applied over it. The
-// first name given for a code that glyphText reads wins. A code given only
-// names it cannot read decodes as pdf.js decodes it (evaluator.js:3336-3402
-// and fonts.js:3823), by the first of them: a name that only numbers its
-// glyph gives that number as a character, or where the number is the code's
-// own and the base encoding is a named one, leaves the base's character;
-// any other name gives the code itself, as a font numbering its glyphs by
-// character (TeX's a225) means it.
+// differences returns base with a /Differences array applied over it, the
+// last name given a code winning, as in pdf.js, poppler, and MuPDF. A name
+// glyphText cannot read decodes as pdf.js decodes it (evaluator.js:3336-3402
+// and fonts.js:3823): a name that only numbers its glyph gives that number
+// as a character, or where the number is the code's own and the base
+// encoding is a named one, leaves the base's character; any other name gives
+// the code itself, as a font numbering its glyphs by character (TeX's a225)
+// means it.
 func differences(v Value, base *[256]rune, named bool) *byteEncoder {
 	table := *base
 	enc := &byteEncoder{table: &table}
-	const (
-		unnamed = iota
-		unread
-		read
-	)
-	var state [256]uint8
-	var names [256]string // the first name of each unread code
-	var text []rune
+	var names [256]string
+	var given, unread [256]bool
 	n := -1
 	for i := range v.Len() {
 		x := v.Index(i)
@@ -881,32 +875,36 @@ func differences(v Value, base *[256]rune, named bool) *byteEncoder {
 		case Integer:
 			n = int(x.Int64())
 		case Name:
-			if n >= 0 && n < len(table) && state[n] != read {
-				name := x.Name()
-				text = glyphText(text[:0], name)
-				switch {
-				case len(text) == 1:
-					table[n], state[n] = text[0], read
-				case len(text) > 1:
-					if enc.ligs == nil {
-						enc.ligs = make(map[byte][]rune)
-					}
-					enc.ligs[byte(n)], state[n] = slices.Clone(text), read
-				// pdf.js leaves the base's character under .notdef, which
-				// is often a space.
-				case state[n] == unnamed && name != ".notdef":
-					names[n], state[n] = name, unread
-				}
+			if n >= 0 && n < len(table) {
+				names[n], given[n] = x.Name(), true
 			}
 			n++
 		}
 	}
+	var text []rune
 	hexC := false
 	for n, name := range names {
-		hexC = hexC || state[n] == unread && isHexCName(name)
+		// pdf.js leaves the base's character under .notdef, which is often
+		// a space.
+		if !given[n] || name == ".notdef" {
+			continue
+		}
+		text = glyphText(text[:0], name)
+		switch {
+		case len(text) == 1:
+			table[n] = text[0]
+		case len(text) > 1:
+			if enc.ligs == nil {
+				enc.ligs = make(map[byte][]rune)
+			}
+			enc.ligs[byte(n)] = slices.Clone(text)
+		default:
+			unread[n] = true
+			hexC = hexC || isHexCName(name)
+		}
 	}
 	for n, name := range names {
-		if state[n] != unread {
+		if !unread[n] {
 			continue
 		}
 		code := n
