@@ -1752,6 +1752,7 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 			args = args[2:]
 			fallthrough
 		case "'": // move to next line and show text
+			showText("\n")
 			fallthrough
 		case "Tj": // show text
 			showEncodedText(args[0].RawString())

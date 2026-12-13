@@ -549,6 +549,15 @@ func TestPlainTextLineBreak(t *testing.T) {
 	}
 }
 
+// TestPlainTextNextLineOperators verifies that ' and \", which move to the
+// next line before they show text, break the line as T* does.
+func TestPlainTextNextLineOperators(t *testing.T) {
+	got, err := pageWithContent(`BT /F1 12 Tf 14 TL (one) Tj (two) ' 0 0 (three) " ET`).GetPlainText(nil)
+	if want := "\none\ntwo\nthree"; err != nil || got != want {
+		t.Errorf("text = %q, %v; want %q", got, err, want)
+	}
+}
+
 // textAPIs returns the text each text API reads of p, the Content first,
 // and the first error any reports. GetPlainText's line breaks are dropped.
 func textAPIs(p Page) (texts [4]string, err error) {
