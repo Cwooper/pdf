@@ -1787,15 +1787,13 @@ func (r *Reader) cryptFilters(encrypt dict, V int64) (str, stm, eff cryptMethod,
 }
 
 // cryptFilter returns entry n of the /CF dictionary cf, or nil for one that
-// is missing or fails to read: an entry no stream names fails nothing.
+// is missing or that orSkip skips: an entry no stream names fails nothing.
 func (r *Reader) cryptFilter(cf dict, n name) (param dict) {
-	defer func() {
-		if recover() != nil {
-			param = nil
-		}
-	}()
-	param, _ = r.resolve(objptr{}, cf[n]).data.(dict)
-	return r.resolvedDict(param)
+	orSkip(func() {
+		d, _ := r.resolve(objptr{}, cf[n]).data.(dict)
+		param = r.resolvedDict(d)
+	})
+	return param
 }
 
 // cryptFilterMethod returns the method of a crypt filter dictionary, if a

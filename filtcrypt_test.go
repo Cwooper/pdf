@@ -499,3 +499,18 @@ func TestStringDecryptionCost(t *testing.T) {
 		}
 	}
 }
+
+// TestCryptFilterRaisesLimit verifies that a crypt filter entry that fails to
+// parse reads as missing, and one whose read passes a limit raises it.
+func TestCryptFilterRaisesLimit(t *testing.T) {
+	r := openPDF(t, pagePDF("", streamObj(helloContent), "<< /CFM /AESV2 >>", "<< /CFM"))
+	cf := dict{name("StdCF"): objptr{5, 0}, name("Bad"): objptr{6, 0}}
+	if got := r.cryptFilter(cf, "StdCF"); got["CFM"] != name("AESV2") {
+		t.Fatalf("StdCF = %v, want its dictionary", got)
+	}
+	if got := r.cryptFilter(cf, "Bad"); got != nil {
+		t.Errorf("an entry that fails to parse = %v, want nil", got)
+	}
+	r.cache.budget.Store(0)
+	mustPanic(t, "budget", func() { r.cryptFilter(cf, "StdCF") })
+}
