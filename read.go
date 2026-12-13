@@ -95,10 +95,12 @@ var DebugOn = false
 
 // A Reader is a single PDF file open for reading.
 // It is safe for concurrent use; goroutines share its caches and its budgets
-// over its lifetime: its streams decode at most the larger of 128 MB and 32
-// times the file size, and its pages show at most 2^23 glyphs. A page whose
-// content decodes past its Limits.PageContent fails. A caller reading the
-// file through many times should open a new Reader for each pass.
+// over its lifetime. Its streams decode at most the larger of 128 MB and 32
+// times the file size, and every read of a stream counts, so a caller reading
+// the file through many times should open a new Reader for each pass. Its
+// pages show at most Limits.DocGlyphs glyphs, where a page read again, by
+// any method, counts only for the glyphs past its longest completed read. A
+// page whose content decodes past its Limits.PageContent fails.
 type Reader struct {
 	f          io.ReaderAt
 	end        int64
@@ -322,6 +324,10 @@ type Limits struct {
 	// PageContent caps the decoded bytes of a page's content streams, all
 	// of them together, that text extraction reads. The default is 16 MB.
 	PageContent int64
+	// DocGlyphs caps the glyphs and rectangles text extraction shows across
+	// the Reader's pages, each page counted at its longest completed read.
+	// The default is 1<<23.
+	DocGlyphs int64
 }
 
 const defaultMaxPages = 1 << 20
@@ -332,6 +338,9 @@ func (l Limits) orDefaults() Limits {
 	}
 	if l.PageContent <= 0 {
 		l.PageContent = maxInterpretBytes
+	}
+	if l.DocGlyphs <= 0 {
+		l.DocGlyphs = maxDocGlyphs
 	}
 	return l
 }
@@ -347,12 +356,11 @@ type Options struct {
 // A LimitError reports a file that passes one of a Reader's limits. Limit
 // names the Limits field passed, or for a cap Limits does not set:
 // PageTreeNodes and PageTreeDepth for the page tree, DecodeBudget for the
-// bytes the Reader's streams decode in all, PageGlyphs and DocGlyphs for the
-// glyphs text extraction shows on a page and in all, and ObjectDepth for the
-// nesting of one object read from the file (a content stream's operands skip
-// it instead). Methods that return no error, Page.Content
-// included, raise it as a panic; a Reader from NewReader stops its page walk
-// at the page tree's caps instead.
+// bytes the Reader's streams decode in all, PageGlyphs for the glyphs text
+// extraction shows on one page, and ObjectDepth for the nesting of one object
+// read from the file (a content stream's operands skip it instead). Methods
+// that return no error, Page.Content included, raise it as a panic; a Reader
+// from NewReader stops its page walk at the page tree's caps instead.
 type LimitError struct {
 	Limit string
 	Max   int64
@@ -473,7 +481,7 @@ func openAt(f io.ReaderAt, size int64, o Options) (r *Reader, err error) {
 	}
 	r.cache.limit = max(minDecodeBudget, decodeBudgetRatio*size)
 	r.cache.budget.Store(r.cache.limit)
-	r.cache.glyphs.Store(maxDocGlyphs)
+	r.cache.glyphs.Store(o.Limits.orDefaults().DocGlyphs)
 	pos := end - chunk + int64(i)
 	b := newBuffer(io.NewSectionReader(f, pos, end-pos), pos)
 	b.allowEOF = true
@@ -1207,9 +1215,10 @@ type readerCache struct {
 	// streams may yield.
 	budget atomic.Int64
 	limit  int64
-	// glyphs is what remains of the limit on the glyphs text extraction
-	// shows, which is otherwise bounded only per page.
+	// glyphs is what remains of Limits.DocGlyphs; shown holds, by Page.num,
+	// the most glyphs a completed read of each page has shown.
 	glyphs atomic.Int64
+	shown  map[int]int
 }
 
 // A budgetReader charges what it reads against its Reader's decode budget.

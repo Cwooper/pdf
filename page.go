@@ -67,9 +67,8 @@ const (
 	// kilobytes.
 	maxPageGlyphs = 1 << 18
 
-	// maxDocGlyphs bounds the glyphs text extraction shows across one
-	// Reader's pages, however many pages share a content stream. A 2,054-page
-	// book shows 3.5 million.
+	// maxDocGlyphs is the default Limits.DocGlyphs: about 3,500 pages of a
+	// book at 2,400 glyphs a page, or 1,700 of two-column text at 4,900.
 	maxDocGlyphs = 32 * maxPageGlyphs
 
 	// maxGstackDepth bounds the graphics states q saves in Page.Content; a q
@@ -86,6 +85,9 @@ type Page struct {
 	// page tree, found as the tree was walked, so that Resources need not
 	// parse the page's ancestors again.
 	inherited *unresolved
+	// num is the page's number in its Reader's page list, or 0 for a Page
+	// built by hand, which the glyph budget then charges for every read.
+	num int
 }
 
 // An unresolved value is resolved only when asked for, so that a value many
@@ -104,7 +106,7 @@ func (r *Reader) Page(num int) Page {
 		return Page{}
 	}
 	e := pages[num-1]
-	return Page{V: r.resolve(e.parent, e.kid), inherited: e.resources}
+	return Page{V: r.resolve(e.parent, e.kid), inherited: e.resources, num: num}
 }
 
 // NumPage returns the number of pages in the PDF file: those its page tree
@@ -348,30 +350,65 @@ type pageFonts struct {
 	fonts  map[string]*Font
 }
 
-// A glyphBudget counts the glyphs one page's text extraction shows, or the
-// values it builds for them, against maxPageGlyphs and its Reader's
-// document-wide budget.
+// A glyphBudget counts the glyphs one read of a page shows, or the values it
+// builds for them, against maxPageGlyphs and its Reader's Limits.DocGlyphs.
+// The document budget is charged only for glyphs past paid, so that reading
+// a page again, by any method, costs what its longest completed read cost.
 type glyphBudget struct {
-	r *Reader
-	n int
+	r    *Reader
+	n    int
+	page int // Page.num
+	paid int // the most glyphs a completed read of the page has shown
+}
+
+func (p Page) glyphBudget() glyphBudget {
+	g := glyphBudget{r: p.V.r, page: p.num}
+	if c := g.cache(); c != nil && g.page > 0 {
+		c.mu.Lock()
+		g.paid = c.shown[g.page]
+		c.mu.Unlock()
+	}
+	return g
+}
+
+func (g *glyphBudget) cache() *readerCache {
+	if g.r == nil {
+		return nil
+	}
+	return g.r.cache
 }
 
 func (g *glyphBudget) spend(n int) {
 	if g.n += n; g.n > maxPageGlyphs {
 		panic(LimitError{"PageGlyphs", maxPageGlyphs})
 	}
-	if g.r != nil && g.r.cache != nil && g.r.cache.glyphs.Add(-int64(n)) < 0 {
-		panic(LimitError{"DocGlyphs", maxDocGlyphs})
+	if c := g.cache(); c != nil {
+		if over := min(n, g.n-g.paid); over > 0 && c.glyphs.Add(-int64(over)) < 0 {
+			panic(LimitError{"DocGlyphs", g.r.limits.orDefaults().DocGlyphs})
+		}
 	}
 }
 
 // left returns how many more glyphs the page may show.
 func (g *glyphBudget) left() int {
 	n := maxPageGlyphs - g.n
-	if g.r != nil && g.r.cache != nil {
-		n = min(n, int(max(0, g.r.cache.glyphs.Load())))
+	if c := g.cache(); c != nil {
+		n = min(n, max(0, g.paid-g.n)+int(min(int64(n), max(0, c.glyphs.Load()))))
 	}
 	return n
+}
+
+// done records a read that reached the end of the page. One a limit cut
+// short records nothing, so the next read of the page is charged again.
+func (g *glyphBudget) done() {
+	if c := g.cache(); c != nil && g.page > 0 && g.n > g.paid {
+		c.mu.Lock()
+		if c.shown == nil {
+			c.shown = make(map[int]int)
+		}
+		c.shown[g.page] = max(c.shown[g.page], g.n)
+		c.mu.Unlock()
+	}
 }
 
 // noFont is the font of a name the page does not define. Its encoding is set
@@ -1369,7 +1406,7 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 	showText := func(s string) {
 		textBuilder.WriteString(s)
 	}
-	glyphs := glyphBudget{r: p.V.r}
+	glyphs := p.glyphBudget()
 	showEncodedText := func(s string) {
 		textBuilder.WriteString(decodeText(enc, s, &glyphs))
 	}
@@ -1428,6 +1465,7 @@ func (p Page) GetPlainText(fonts map[string]*Font) (result string, err error) {
 			}
 		}
 	})
+	glyphs.done()
 	return textBuilder.String(), nil
 }
 
@@ -1538,7 +1576,7 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 	var enc TextEncoding = &nopEncoder{}
 	var saved encStack
 	var currentX, currentY float64
-	glyphs := glyphBudget{r: p.V.r}
+	glyphs := p.glyphBudget()
 	// Each Text costs its glyphs, and an empty one, as Td makes, costs one.
 	show := func(raw string) {
 		s := decodeText(enc, raw, &glyphs)
@@ -1610,6 +1648,7 @@ func (p Page) walkTextBlocks(emit func(x, y float64, s string)) {
 			currentY = args[5].Float64()
 		}
 	})
+	glyphs.done()
 }
 
 // Content returns the page's content.
@@ -1628,7 +1667,7 @@ func (p Page) Content() Content {
 	}
 
 	var text []Text
-	glyphs := glyphBudget{r: p.V.r}
+	glyphs := p.glyphBudget()
 	// glyph shows ch, w0 wide in glyph space, at the text position.
 	glyph := func(ch rune, w0 float64) {
 		glyphs.spend(1)
@@ -1869,6 +1908,7 @@ func (p Page) Content() Content {
 			g.Th = args[0].Float64() / 100
 		}
 	})
+	glyphs.done()
 	return Content{text, rect}
 }
 

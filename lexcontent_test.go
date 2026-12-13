@@ -345,12 +345,22 @@ func TestContentsArray(t *testing.T) {
 	})
 }
 
+// sharedPagesPDF returns a file of n pages sharing one content stream.
+func sharedPagesPDF(n int, content string) []byte {
+	kids := make([]string, n)
+	objs := []string{streamObj(content)}
+	for i := range n {
+		kids[i] = fmt.Sprintf("%d 0 R", i+4)
+		objs = append(objs, "<< /Type /Page /Contents 3 0 R >>")
+	}
+	return pageTreePDF(fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n), objs...)
+}
+
 // TestDocumentGlyphBudget verifies that the glyphs text extraction shows
-// count against a budget shared by every page and call on a Reader, however
-// many pages share one content stream.
+// count against a budget shared by every page of a Reader, however many
+// pages share one content stream.
 func TestDocumentGlyphBudget(t *testing.T) {
-	data := pageTreePDF("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-		"<< /Type /Page /Contents 5 0 R >>", "<< /Type /Page /Contents 5 0 R >>", streamObj("BT (0123456789) Tj ET"))
+	data := sharedPagesPDF(2, "BT (0123456789) Tj ET")
 	open := func() *Reader {
 		r := openPDF(t, data)
 		r.cache.glyphs.Store(15)
@@ -367,6 +377,62 @@ func TestDocumentGlyphBudget(t *testing.T) {
 	if _, err := open().GetStyledTexts(); err == nil || !strings.Contains(err.Error(), "glyphs") {
 		t.Errorf("GetStyledTexts: got %v, want the glyph budget reported", err)
 	}
+}
+
+// TestGlyphBudgetCountsPageOnce verifies that the document glyph budget
+// charges a page for its longest read alone: reading it again is free, a
+// method that shows more than an earlier one pays the difference, and a page
+// not yet read still fails once the budget is spent.
+func TestGlyphBudgetCountsPageOnce(t *testing.T) {
+	const limit = 25
+	open := func(data []byte) *Reader {
+		r, err := openOptions(t, data, Limits{DocGlyphs: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	spent := func(p Page) (ok bool) {
+		defer func() {
+			var le LimitError
+			err, _ := recover().(error)
+			ok = errors.As(err, &le) && le.Limit == "DocGlyphs" && le.Max == limit
+		}()
+		p.Content()
+		return false
+	}
+	t.Run("read again", func(t *testing.T) {
+		r := open(sharedPagesPDF(3, "BT (0123456789) Tj ET"))
+		for range 3 {
+			for i := 1; i <= 2; i++ {
+				p := r.Page(i)
+				if got := contentText(p); got != "0123456789" {
+					t.Fatalf("page %d shows %q", i, got)
+				}
+				if got, err := p.GetPlainText(nil); err != nil || got != "\n0123456789" {
+					t.Fatalf("page %d: GetPlainText = %q, %v", i, got, err)
+				}
+			}
+		}
+		if !spent(r.Page(3)) {
+			t.Error("page 3 read within a budget pages 1 and 2 spent")
+		}
+	})
+	// GetPlainText shows no rectangle, so it cannot have paid for Content's.
+	t.Run("a longer read", func(t *testing.T) {
+		r := open(sharedPagesPDF(2, "BT (ab) Tj ET "+strings.Repeat("0 0 1 1 re ", 12)))
+		for i := 1; i <= 2; i++ {
+			if _, err := r.Page(i).GetPlainText(nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := len(r.Page(1).Content().Rect); n != 12 {
+			t.Fatalf("page 1 shows %d rectangles, want 12", n)
+		}
+		if !spent(r.Page(2)) {
+			t.Error("page 2's rectangles read within a budget page 1's spent")
+		}
+	})
 }
 
 // TestStyledSentenceLinear verifies that GetStyledTexts builds a sentence in
