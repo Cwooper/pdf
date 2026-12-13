@@ -530,7 +530,7 @@ func readXref(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 	return nil, objptr{}, nil, fmt.Errorf("malformed PDF: cross-reference table not found: %v", tok)
 }
 
-func readPrevXrefs(r *Reader, table *xrefTable, first object, size int64) error {
+func readPrevXrefs(r *Reader, table *xrefTable, first object) error {
 	// /Prev offsets come from the file and can form a cycle. Everything a
 	// repeated section describes is already in the table, so the chain just
 	// ends there.
@@ -548,7 +548,7 @@ func readPrevXrefs(r *Reader, table *xrefTable, first object, size int64) error 
 		}
 		seen[off] = true
 		b := newBuffer(r.section(off, r.end), off)
-		next, err := readPrevXref(r, b, table, size)
+		next, err := readPrevXref(r, b, table)
 		if err != nil {
 			return err
 		}
@@ -564,7 +564,7 @@ func readPrevXrefs(r *Reader, table *xrefTable, first object, size int64) error 
 // section is read as what it is, a table or a stream, whatever the newer
 // ones were, as pdf.js does (xref.js readXRef); their entries, already in
 // table, win.
-func readPrevXref(r *Reader, b *buffer, table *xrefTable, size int64) (object, error) {
+func readPrevXref(r *Reader, b *buffer, table *xrefTable) (object, error) {
 	tok := b.readToken()
 	if tok == keyword("xref") {
 		if err := readXrefTableData(b, table); err != nil {
@@ -593,9 +593,6 @@ func readPrevXref(r *Reader, b *buffer, table *xrefTable, size int64) (object, e
 	psize := prev.Key("Size").Int64()
 	if psize < 0 {
 		return nil, fmt.Errorf("malformed PDF: xref prev stream has negative Size %d", psize)
-	}
-	if psize > size {
-		return nil, fmt.Errorf("malformed PDF: xref prev stream larger than last section")
 	}
 	if err := readXrefStreamData(r, prevstrm, table, psize); err != nil {
 		return nil, fmt.Errorf("malformed PDF: reading xref prev stream: %w", err)
@@ -630,7 +627,7 @@ func readXrefStream(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: %w", err)
 	}
 
-	if err := readPrevXrefs(r, table, strm.hdr["Prev"], size); err != nil {
+	if err := readPrevXrefs(r, table, strm.hdr["Prev"]); err != nil {
 		return nil, objptr{}, nil, err
 	}
 
@@ -779,7 +776,7 @@ func readXrefTable(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 	if err := checkObjectNumber(size); err != nil {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer /Size: %w", err)
 	}
-	if err := readPrevXrefs(r, table, trailer["Prev"], size); err != nil {
+	if err := readPrevXrefs(r, table, trailer["Prev"]); err != nil {
 		return nil, objptr{}, nil, err
 	}
 	return table, objptr{}, trailer, nil

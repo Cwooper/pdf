@@ -344,6 +344,32 @@ func TestXrefTableOverStream(t *testing.T) {
 	}
 }
 
+// TestXrefPrevStreamSizeUndercount verifies that an update whose /Size
+// undercounts the objects reads over an xref stream whose /Size is larger,
+// as the same miscount reads over a table: /Size bounds nothing a chain
+// reads.
+func TestXrefPrevStreamSizeUndercount(t *testing.T) {
+	base := xrefStreamFile(
+		testObj{num: 1, body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		testObj{num: 2, body: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		testObj{num: 3, body: "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"},
+		testObj{num: 4, body: streamObj(helloContent)})
+	var stream int
+	fmt.Sscanf(string(base[bytes.LastIndex(base, []byte("startxref")):]), "startxref\n%d", &stream)
+	content := len(base)
+	base = fmt.Appendf(base, "4 0 obj\n%s\nendobj\n", streamObj("BT /F1 12 Tf 72 700 Td (Updated) Tj ET"))
+
+	table := fmt.Appendf(slices.Clone(base), "xref\n4 1\n%010d 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n",
+		content, stream, len(base))
+	// The update stream's /Size is 7; 5 keeps every offset.
+	newer := bytes.Replace(appendXrefStream(slices.Clone(base), 6, map[int][3]int{4: {1, content, 0}}, stream), []byte("/Size 7"), []byte("/Size 5"), 1)
+	for name, data := range map[string][]byte{"a table": table, "a stream": newer} {
+		if got := contentFileText(t, data); got != "Updated" {
+			t.Errorf("%s with /Size 5 over a stream with /Size 6: text = %q, want %q", name, got, "Updated")
+		}
+	}
+}
+
 // TestFreeXrefEntryWins verifies that an update's table marking an object
 // free hides an older section's entry for it, table or stream, as pdf.js
 // keeps a free entry: the object was deleted.
