@@ -526,11 +526,7 @@ func readXref(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 	return nil, objptr{}, nil, fmt.Errorf("malformed PDF: cross-reference table not found: %v", tok)
 }
 
-// readPrevXrefs walks a /Prev chain of cross-reference sections. first is the
-// /Prev entry of the most recently read section; parse is called with a buffer
-// positioned at the start of each previous section and must return that
-// section's own /Prev entry (or nil) to continue the chain.
-func readPrevXrefs(r *Reader, first object, parse func(b *buffer) (object, error)) error {
+func readPrevXrefs(r *Reader, table *xrefTable, first object, size int64) error {
 	// /Prev offsets come from the file and can form a cycle. Everything a
 	// repeated section describes is already in the table, so the chain just
 	// ends there.
@@ -547,14 +543,56 @@ func readPrevXrefs(r *Reader, first object, parse func(b *buffer) (object, error
 			return nil
 		}
 		seen[off] = true
-		b := newBuffer(r.section(off, r.end), off)
-		next, err := parse(b)
+		next, err := readPrevXref(r, newBuffer(r.section(off, r.end), off), table, size)
 		if err != nil {
 			return err
 		}
 		prev = next
 	}
 	return nil
+}
+
+// readPrevXref reads the section at b into table and returns its /Prev. A
+// section is read as what it is, a table or a stream, whatever the newer
+// ones were, as pdf.js does (xref.js readXRef); their entries, already in
+// table, win.
+func readPrevXref(r *Reader, b *buffer, table *xrefTable, size int64) (object, error) {
+	tok := b.readToken()
+	if tok == keyword("xref") {
+		if err := readXrefTableData(b, table); err != nil {
+			return nil, fmt.Errorf("malformed PDF: %w", err)
+		}
+		trailer, ok := b.readObject().(dict)
+		if !ok {
+			return nil, fmt.Errorf("malformed PDF: xref Prev table not followed by trailer dictionary")
+		}
+		return trailer["Prev"], nil
+	}
+	b.unreadToken(tok)
+	obj1 := b.readObject()
+	obj, ok := obj1.(objdef)
+	if !ok {
+		return nil, fmt.Errorf("malformed PDF: xref prev stream not found: %v", objfmt(obj1))
+	}
+	prevstrm, ok := obj.obj.(stream)
+	if !ok {
+		return nil, fmt.Errorf("malformed PDF: xref prev stream not found: %v", objfmt(obj))
+	}
+	prev := Value{r: r, data: prevstrm}
+	if prev.Key("Type").Name() != "XRef" {
+		return nil, fmt.Errorf("malformed PDF: xref prev stream does not have type XRef")
+	}
+	psize := prev.Key("Size").Int64()
+	if psize < 0 {
+		return nil, fmt.Errorf("malformed PDF: xref prev stream has negative Size %d", psize)
+	}
+	if psize > size {
+		return nil, fmt.Errorf("malformed PDF: xref prev stream larger than last section")
+	}
+	if err := readXrefStreamData(r, prevstrm, table, psize); err != nil {
+		return nil, fmt.Errorf("malformed PDF: reading xref prev stream: %w", err)
+	}
+	return prevstrm.hdr["Prev"], nil
 }
 
 func readXrefStream(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
@@ -580,79 +618,46 @@ func readXrefStream(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref stream Size: %w", err)
 	}
 	table := newXrefTable(size)
-
-	table, err := readXrefStreamData(r, strm, table, size)
-	if err != nil {
+	if err := readXrefStreamData(r, strm, table, size); err != nil {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: %w", err)
 	}
 
-	err = readPrevXrefs(r, strm.hdr["Prev"], func(b *buffer) (object, error) {
-		obj1 := b.readObject()
-		obj, ok := obj1.(objdef)
-		if !ok {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream not found: %v", objfmt(obj1))
-		}
-		prevstrm, ok := obj.obj.(stream)
-		if !ok {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream not found: %v", objfmt(obj))
-		}
-		prev := Value{r: r, data: prevstrm}
-		if prev.Kind() != Stream {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream is not stream: %v", prev)
-		}
-		if prev.Key("Type").Name() != "XRef" {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream does not have type XRef")
-		}
-		psize := prev.Key("Size").Int64()
-		if psize < 0 {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream has negative Size %d", psize)
-		}
-		if psize > size {
-			return nil, fmt.Errorf("malformed PDF: xref prev stream larger than last stream")
-		}
-		var dataErr error
-		table, dataErr = readXrefStreamData(r, prev.data.(stream), table, psize)
-		if dataErr != nil {
-			return nil, fmt.Errorf("malformed PDF: reading xref prev stream: %w", dataErr)
-		}
-		return prevstrm.hdr["Prev"], nil
-	})
-	if err != nil {
+	if err := readPrevXrefs(r, table, strm.hdr["Prev"], size); err != nil {
 		return nil, objptr{}, nil, err
 	}
 
 	return table, strmptr, strm.hdr, nil
 }
 
-func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*xrefTable, error) {
+func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) error {
 	index, _ := strm.hdr["Index"].(array)
 	if index == nil {
 		index = array{int64(0), size}
 	}
 	if len(index)%2 != 0 {
-		return nil, fmt.Errorf("invalid Index array %v", objfmt(index))
+		return fmt.Errorf("invalid Index array %v", objfmt(index))
 	}
 	ww, ok := strm.hdr["W"].(array)
 	if !ok {
-		return nil, fmt.Errorf("xref stream missing W array")
+		return fmt.Errorf("xref stream missing W array")
 	}
 
 	var w []int
 	for _, x := range ww {
 		i, ok := x.(int64)
 		if !ok || int64(int(i)) != i {
-			return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
+			return fmt.Errorf("invalid W array %v", objfmt(ww))
 		}
 		// A /W entry is a field width in bytes. A negative one slices the
 		// read buffer with a negative bound below, and a huge one makes
 		// wtotal, and with it the buffer, arbitrarily large.
 		if i < 0 || i > maxXrefFieldWidth {
-			return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
+			return fmt.Errorf("invalid W array %v", objfmt(ww))
 		}
 		w = append(w, int(i))
 	}
 	if len(w) < 3 {
-		return nil, fmt.Errorf("invalid W array %v", objfmt(ww))
+		return fmt.Errorf("invalid W array %v", objfmt(ww))
 	}
 
 	v := Value{r: r, data: strm}
@@ -661,7 +666,7 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*
 		wtotal += wid
 	}
 	if wtotal == 0 {
-		return nil, fmt.Errorf("invalid W array %v: no bytes per entry", objfmt(ww))
+		return fmt.Errorf("invalid W array %v: no bytes per entry", objfmt(ww))
 	}
 	buf := make([]byte, wtotal)
 	data := v.Reader()
@@ -669,23 +674,23 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*
 		start, ok1 := index[0].(int64)
 		n, ok2 := index[1].(int64)
 		if !ok1 || !ok2 || n < 0 {
-			return nil, fmt.Errorf("malformed Index pair %v %v %T %T", objfmt(index[0]), objfmt(index[1]), index[0], index[1])
+			return fmt.Errorf("malformed Index pair %v %v %T %T", objfmt(index[0]), objfmt(index[1]), index[0], index[1])
 		}
 		index = index[2:]
 		// Object numbers must fit an objptr's uint32.
 		if err := checkObjectNumber(start); err != nil {
-			return nil, fmt.Errorf("invalid Index start: %w", err)
+			return fmt.Errorf("invalid Index start: %w", err)
 		}
 		if err := checkObjectNumber(start + n); err != nil {
-			return nil, fmt.Errorf("invalid Index range: %w", err)
+			return fmt.Errorf("invalid Index range: %w", err)
 		}
 		for i := range n {
 			if table.rows++; table.rows > maxXrefRows {
-				return nil, fmt.Errorf("xref streams hold more than %d rows", maxXrefRows)
+				return fmt.Errorf("xref streams hold more than %d rows", maxXrefRows)
 			}
 			_, err := io.ReadFull(data, buf)
 			if err != nil {
-				return nil, fmt.Errorf("error reading xref stream: %w", err)
+				return fmt.Errorf("error reading xref stream: %w", err)
 			}
 			v1 := decodeInt(buf[0:w[0]])
 			if w[0] == 0 {
@@ -698,14 +703,14 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*
 				continue
 			}
 			if table.n >= maxXrefEntries {
-				return nil, fmt.Errorf("xref stream holds more than %d entries", maxXrefEntries)
+				return fmt.Errorf("xref stream holds more than %d entries", maxXrefEntries)
 			}
 			switch v1 {
 			case 0:
 				table.put(x, xref{ptr: objptr{0, 65535}})
 			case 1:
 				if v2 < 0 {
-					return nil, fmt.Errorf("negative offset in xref stream entry %d", x)
+					return fmt.Errorf("negative offset in xref stream entry %d", x)
 				}
 				table.put(x, xref{ptr: objptr{x, uint16(v3)}, offset: int64(v2)})
 			case 2:
@@ -717,7 +722,7 @@ func readXrefStreamData(r *Reader, strm stream, table *xrefTable, size int64) (*
 			}
 		}
 	}
-	return table, nil
+	return nil
 }
 
 func decodeInt(b []byte) int {
@@ -743,33 +748,14 @@ func ensureXrefLen(table []xref, x, limit int) []xref {
 }
 
 func readXrefTable(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
-	table, err := readXrefTableData(b, newXrefTable(0))
-	if err != nil {
+	table := newXrefTable(0)
+	if err := readXrefTableData(b, table); err != nil {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: %w", err)
 	}
 
 	trailer, ok := b.readObject().(dict)
 	if !ok {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: xref table not followed by trailer dictionary")
-	}
-
-	err = readPrevXrefs(r, trailer["Prev"], func(b *buffer) (object, error) {
-		if tok := b.readToken(); tok != keyword("xref") {
-			return nil, fmt.Errorf("malformed PDF: xref Prev does not point to xref")
-		}
-		var dataErr error
-		table, dataErr = readXrefTableData(b, table)
-		if dataErr != nil {
-			return nil, fmt.Errorf("malformed PDF: %w", dataErr)
-		}
-		prevTrailer, ok := b.readObject().(dict)
-		if !ok {
-			return nil, fmt.Errorf("malformed PDF: xref Prev table not followed by trailer dictionary")
-		}
-		return prevTrailer["Prev"], nil
-	})
-	if err != nil {
-		return nil, objptr{}, nil, err
 	}
 
 	size, ok := trailer[name("Size")].(int64)
@@ -779,10 +765,13 @@ func readXrefTable(r *Reader, b *buffer) (*xrefTable, objptr, dict, error) {
 	if err := checkObjectNumber(size); err != nil {
 		return nil, objptr{}, nil, fmt.Errorf("malformed PDF: trailer /Size: %w", err)
 	}
+	if err := readPrevXrefs(r, table, trailer["Prev"], size); err != nil {
+		return nil, objptr{}, nil, err
+	}
 	return table, objptr{}, trailer, nil
 }
 
-func readXrefTableData(b *buffer, table *xrefTable) (*xrefTable, error) {
+func readXrefTableData(b *buffer, table *xrefTable) error {
 	for {
 		tok := b.readToken()
 		if tok == keyword("trailer") {
@@ -791,38 +780,38 @@ func readXrefTableData(b *buffer, table *xrefTable) (*xrefTable, error) {
 		start, ok1 := tok.(int64)
 		n, ok2 := b.readToken().(int64)
 		if !ok1 || !ok2 || n < 0 {
-			return nil, fmt.Errorf("malformed xref table")
+			return fmt.Errorf("malformed xref table")
 		}
 		// Object numbers must fit an objptr's uint32.
 		if err := checkObjectNumber(start); err != nil {
-			return nil, fmt.Errorf("malformed xref table: %w", err)
+			return fmt.Errorf("malformed xref table: %w", err)
 		}
 		if err := checkObjectNumber(start + n); err != nil {
-			return nil, fmt.Errorf("malformed xref table: %w", err)
+			return fmt.Errorf("malformed xref table: %w", err)
 		}
 		for i := range n {
 			if table.rows++; table.rows > maxXrefRows {
-				return nil, fmt.Errorf("malformed xref table: more than %d rows", maxXrefRows)
+				return fmt.Errorf("malformed xref table: more than %d rows", maxXrefRows)
 			}
 			off, ok1 := b.readToken().(int64)
 			gen, ok2 := b.readToken().(int64)
 			alloc, ok3 := b.readToken().(keyword)
 			if !ok1 || !ok2 || !ok3 || alloc != keyword("f") && alloc != keyword("n") {
-				return nil, fmt.Errorf("malformed xref table")
+				return fmt.Errorf("malformed xref table")
 			}
 			if off < 0 {
-				return nil, fmt.Errorf("malformed xref table: negative offset %d", off)
+				return fmt.Errorf("malformed xref table: negative offset %d", off)
 			}
 			x := uint32(start + i)
 			if table.n >= maxXrefEntries {
-				return nil, fmt.Errorf("malformed xref table: more than %d entries", maxXrefEntries)
+				return fmt.Errorf("malformed xref table: more than %d entries", maxXrefEntries)
 			}
-			if alloc == "n" && table.get(x).offset == 0 {
+			if alloc == "n" && table.get(x).ptr == (objptr{}) {
 				table.put(x, xref{ptr: objptr{x, uint16(gen)}, offset: int64(off)})
 			}
 		}
 	}
-	return table, nil
+	return nil
 }
 
 // validHeader reports whether buf opens with a PDF 1.0 to 1.7 or 2.x header

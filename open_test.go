@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -270,5 +271,75 @@ func TestStartxrefSearchBounded(t *testing.T) {
 	}
 	if most := size + size/100 + 1<<12; rd.n > most {
 		t.Errorf("read %d bytes of %d, want at most %d", rd.n, size, most)
+	}
+}
+
+// appendXrefStream appends to data an update ending in an xref stream, object
+// num, holding rows (an object number's three fields under /W [1 4 2]), a row
+// for itself, and /Prev prev.
+func appendXrefStream(data []byte, num int, rows map[int][3]int, prev int) []byte {
+	rows[num] = [3]int{1, len(data), 0}
+	var index, e bytes.Buffer
+	for _, n := range slices.Sorted(maps.Keys(rows)) {
+		r := rows[n]
+		fmt.Fprintf(&index, "%d 1 ", n)
+		e.Write([]byte{byte(r[0]), byte(r[1] >> 24), byte(r[1] >> 16), byte(r[1] >> 8), byte(r[1]), byte(r[2] >> 8), byte(r[2])})
+	}
+	data = fmt.Appendf(data, "%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Index [%s] /Root 1 0 R /Prev %d /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+		num, num+1, index.String(), prev, e.Len(), e.String())
+	return fmt.Appendf(data, "startxref\n%d\n%%%%EOF\n", rows[num][1])
+}
+
+// TestXrefStreamOverTable verifies that an incremental update ending in an
+// xref stream reads over a file with a table, each section read as what it
+// is as in pdf.js, poppler, and MuPDF, and that the update's entries win.
+func TestXrefStreamOverTable(t *testing.T) {
+	const updated = "BT /F1 12 Tf 72 700 Td (Updated) Tj ET"
+	base := pagePDF("", streamObj(helloContent))
+	table := bytes.Index(base, []byte("\nxref\n")) + 1
+
+	t.Run("content replaced", func(t *testing.T) {
+		data := slices.Clone(base)
+		content := len(data)
+		data = fmt.Appendf(data, "4 0 obj\n%s\nendobj\n", streamObj(updated))
+		data = appendXrefStream(data, 6, map[int][3]int{4: {1, content, 0}}, table)
+		if got := contentFileText(t, data); got != "Updated" {
+			t.Errorf("text = %q, want %q", got, "Updated")
+		}
+	})
+
+	// The update gives the page index 0 in its object stream, which a table
+	// row took for an unset entry.
+	t.Run("page replaced in an object stream", func(t *testing.T) {
+		data := slices.Clone(base)
+		content := len(data)
+		data = fmt.Appendf(data, "6 0 obj\n%s\nendobj\n", streamObj(updated))
+		objStm := len(data)
+		const page = "3 0 << /Type /Page /Parent 2 0 R /Contents 6 0 R >>"
+		data = fmt.Appendf(data, "7 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(page), page)
+		data = appendXrefStream(data, 8, map[int][3]int{3: {2, 7, 0}, 6: {1, content, 0}, 7: {1, objStm, 0}}, table)
+		if got := contentFileText(t, data); got != "Updated" {
+			t.Errorf("text = %q, want %q", got, "Updated")
+		}
+	})
+}
+
+// TestXrefTableOverStream verifies that an incremental update ending in a
+// table reads over a file with an xref stream, and that the update's entries
+// win.
+func TestXrefTableOverStream(t *testing.T) {
+	data := xrefStreamFile(
+		testObj{num: 1, body: "<< /Type /Catalog /Pages 2 0 R >>"},
+		testObj{num: 2, body: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"},
+		testObj{num: 3, body: "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"},
+		testObj{num: 4, body: streamObj(helloContent)})
+	var stream int
+	fmt.Sscanf(string(data[bytes.LastIndex(data, []byte("startxref")):]), "startxref\n%d", &stream)
+	content := len(data)
+	data = fmt.Appendf(data, "4 0 obj\n%s\nendobj\n", streamObj("BT /F1 12 Tf 72 700 Td (Updated) Tj ET"))
+	table := len(data)
+	data = fmt.Appendf(data, "xref\n4 1\n%010d 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", content, stream, table)
+	if got := contentFileText(t, data); got != "Updated" {
+		t.Errorf("text = %q, want %q", got, "Updated")
 	}
 }

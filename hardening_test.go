@@ -81,14 +81,14 @@ func TestXrefEntryBound(t *testing.T) {
 	}
 
 	b := newBuffer(strings.NewReader("1 1\n0000000009 00000 n \ntrailer"), 0)
-	if _, err := readXrefTableData(b, full()); err == nil {
+	if err := readXrefTableData(b, full()); err == nil {
 		t.Error("classic table: got nil error, want the entry bound reported")
 	}
 
 	data := "\x01\x09\x00"
 	r := &Reader{f: bytes.NewReader([]byte(data)), end: int64(len(data))}
 	hdr := dict{name("Length"): int64(len(data)), name("W"): array{int64(1), int64(1), int64(1)}, name("Index"): array{int64(1), int64(1)}}
-	if _, err := readXrefStreamData(r, stream{hdr, objptr{}, 0}, full(), 2); err == nil {
+	if err := readXrefStreamData(r, stream{hdr, objptr{}, 0}, full(), 2); err == nil {
 		t.Error("xref stream: got nil error, want the entry bound reported")
 	}
 }
@@ -113,6 +113,18 @@ func TestCyclicPrevChain(t *testing.T) {
 			"\x01\x09\x00",
 		)
 		mustNotCrash(t, func() { openBytes(data) })
+	})
+
+	t.Run("a stream and a table", func(t *testing.T) {
+		const stream = "1 0 obj\n<< /Type /XRef /Size 1 /W [1 1 1] /Length 3 /Prev %010d >>\nstream\n\x00\x00\x00\nendstream\nendobj\n"
+		table := headerLen + len(fmt.Sprintf(stream, 0))
+		data := fmt.Sprintf("%%PDF-1.5\n%s"+stream+"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev %d >>\nstartxref\n%d\n%%%%EOF\n",
+			pad(), table, headerLen, table)
+		mustNotCrash(t, func() {
+			if err := openBytes([]byte(data)); err != nil {
+				t.Error(err)
+			}
+		})
 	})
 }
 
@@ -585,6 +597,23 @@ func TestXrefRowsBounded(t *testing.T) {
 	}
 	if err := openBytes(chain(maxXrefRows/2 + 1)); err == nil || !strings.Contains(err.Error(), "rows") {
 		t.Errorf("%d rows: got %v, want the row budget reported", maxXrefRows+2, err)
+	}
+
+	// A table under a stream draws on the same budget.
+	mixed := func(streamRows int) []byte {
+		comp := deflate(bytes.Repeat([]byte{3, 0}, streamRows))
+		data := xrefTablePDF("0 2\n0000000000 65535 f \n0000000000 65535 f \n", "<< /Size 2 >>")
+		table := bytes.Index(data, []byte("xref"))
+		start := len(data)
+		data = fmt.Appendf(data, "1 0 obj\n<< /Type /XRef /Size %d /W [1 1 0] /Filter /FlateDecode /Prev %d /Length %d >>\nstream\n%s\nendstream\nendobj\n",
+			streamRows, table, len(comp), comp)
+		return fmt.Appendf(data, "startxref\n%d\n%%%%EOF\n", start)
+	}
+	if err := openBytes(mixed(maxXrefRows - 2)); err != nil {
+		t.Errorf("%d rows over a table of 2: NewReader: %v", maxXrefRows-2, err)
+	}
+	if err := openBytes(mixed(maxXrefRows - 1)); err == nil || !strings.Contains(err.Error(), "rows") {
+		t.Errorf("%d rows over a table of 2: got %v, want the row budget reported", maxXrefRows-1, err)
 	}
 }
 
